@@ -10,6 +10,7 @@ import errorHandler from "./app/middlewares/globalErrorHandler";
 import { notFound } from "./app/middlewares/notFound";
 import { AdminRoutes } from "./app/modules/admin/admin.route";
 import { AuthRoutes } from "./app/modules/auth/auth.route";
+import { CourseRoutes } from "./app/modules/course/course.route";
 import { UserRoutes } from "./app/modules/user/user.route";
 
 const app: Application = express();
@@ -33,6 +34,7 @@ app.use(cookieParser());
 app.use("/api/v1/auth", AuthRoutes);
 app.use("/api/v1/users", UserRoutes);
 app.use("/api/v1/admin", AdminRoutes);
+app.use("/api/v1/courses", CourseRoutes);
 
 app.get("/", async (_: Request, res: Response) => {
 	res.status(200).json({

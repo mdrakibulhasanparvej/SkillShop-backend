@@ -1519,7 +1519,7 @@ router2.post("/logout", AuthController.logout);
 router2.get("/me", auth_default(), AuthController.getMe);
 var AuthRoutes = router2;
 
-// src/app/modules/user/user.route.ts
+// src/app/modules/course/course.route.ts
 import { Router as Router3 } from "express";
 
 // src/app/lib/multer.ts
@@ -1586,7 +1586,10 @@ var mergeMulterPayload = (...fields) => {
 };
 var mergeMulterPayload_default = mergeMulterPayload;
 
-// src/app/modules/user/user.service.ts
+// src/app/modules/course/course.controller.ts
+import status9 from "http-status";
+
+// src/app/modules/course/course.service.ts
 import status8 from "http-status";
 
 // src/app/lib/cloudinary.ts
@@ -1626,14 +1629,386 @@ var uploadImage = async (buffer, options) => {
 };
 var uploadImage_default = uploadImage;
 
+// src/app/modules/course/course.schema.ts
+import z4 from "zod";
+var COURSE_CATEGORIES = [
+  "Web Development",
+  "Design",
+  "Data Science",
+  "Marketing",
+  "Business"
+];
+var COURSE_SORTS = [
+  "newest",
+  "price_asc",
+  "price_desc",
+  "start_date"
+];
+var courseFields = {
+  title: z4.string("Title is required").trim().min(3, "Title must be at least 3 characters").max(150, "Title can't be more than 150 characters"),
+  description: z4.string("Description is required").trim().min(10, "Description must be at least 10 characters").max(5e3, "Description can't be more than 5000 characters"),
+  category: z4.enum(COURSE_CATEGORIES, {
+    error: "Category must be one of the fixed SkillShop categories"
+  }),
+  price: z4.coerce.number("Price must be a number").positive("Price must be greater than 0").max(1e5, "Price is too high"),
+  capacity: z4.coerce.number("Capacity must be a number").int("Capacity must be a whole number").min(1, "Capacity must be at least 1").max(1e3, "Capacity can't be more than 1000"),
+  startDate: z4.coerce.date("Start date must be a valid date"),
+  image: multerFileSchema.optional().nullable()
+};
+var createCourseSchema = z4.object(courseFields, {
+  message: "Please provide a valid object"
+});
+var updateCourseSchema = z4.object(
+  {
+    title: courseFields.title.optional(),
+    description: courseFields.description.optional(),
+    category: courseFields.category.optional(),
+    price: courseFields.price.optional(),
+    capacity: courseFields.capacity.optional(),
+    startDate: courseFields.startDate.optional(),
+    image: courseFields.image
+  },
+  "Please provide a valid object"
+).refine(
+  (payload) => Object.values(payload).some(
+    (value) => value !== void 0 && value !== null
+  ),
+  { message: "Provide at least one field to update" }
+);
+var listCoursesQuerySchema = z4.object({
+  search: z4.string().trim().optional(),
+  category: z4.enum(COURSE_CATEGORIES).optional(),
+  sort: z4.enum(COURSE_SORTS).optional().default("newest"),
+  page: z4.coerce.number().int().min(1).optional().default(1),
+  limit: z4.coerce.number().int().min(1).max(50).optional().default(9)
+});
+
+// src/app/modules/course/course.service.ts
+var COURSE_IMAGE_FOLDER = "skillshop/courses";
+var courseSelect = {
+  id: true,
+  title: true,
+  description: true,
+  category: true,
+  price: true,
+  capacity: true,
+  seatsTaken: true,
+  startDate: true,
+  imageUrl: true,
+  instructorId: true,
+  createdAt: true,
+  updatedAt: true,
+  instructor: {
+    select: { id: true, name: true, avatarUrl: true }
+  }
+};
+var orderByFor = (sort) => {
+  switch (sort) {
+    case "price_asc":
+      return { price: "asc" };
+    case "price_desc":
+      return { price: "desc" };
+    case "start_date":
+      return { startDate: "asc" };
+    default:
+      return { createdAt: "desc" };
+  }
+};
+var listCourses = async (rawQuery) => {
+  const parsed = listCoursesQuerySchema.safeParse(rawQuery);
+  if (!parsed.success) {
+    throw new appError_default(
+      status8.BAD_REQUEST,
+      parsed.error.issues.map((issue) => {
+        const field = issue.path.length > 0 ? issue.path.join(".") : "query";
+        return `${field}: ${issue.message}`;
+      }).join("; ")
+    );
+  }
+  const { search, category, sort, page, limit } = parsed.data;
+  const filters = [];
+  if (search) {
+    filters.push({
+      OR: [
+        { title: { contains: search, mode: "insensitive" } },
+        { description: { contains: search, mode: "insensitive" } }
+      ]
+    });
+  }
+  if (category) {
+    filters.push({ category });
+  }
+  const where = filters.length > 0 ? { AND: filters } : {};
+  const [courses, total] = await Promise.all([
+    prisma.course.findMany({
+      where,
+      select: courseSelect,
+      orderBy: orderByFor(sort),
+      skip: (page - 1) * limit,
+      take: limit
+    }),
+    prisma.course.count({ where })
+  ]);
+  return {
+    data: courses,
+    meta: {
+      page,
+      limit,
+      dataCount: total,
+      totalPages: Math.ceil(total / limit) || 1
+    }
+  };
+};
+var getCourseById = async (courseId) => {
+  const course = await prisma.course.findUnique({
+    where: { id: courseId },
+    select: courseSelect
+  });
+  if (!course) {
+    throw new appError_default(status8.NOT_FOUND, "Course not found");
+  }
+  return course;
+};
+var getMyCourses = async (instructorId) => {
+  return await prisma.course.findMany({
+    where: { instructorId },
+    select: courseSelect,
+    orderBy: { createdAt: "desc" }
+  });
+};
+var uploadCourseImage = async (file) => {
+  if (!file) {
+    return null;
+  }
+  const uploaded = await uploadImage_default(file.buffer, {
+    folder: COURSE_IMAGE_FOLDER
+  });
+  if (!uploaded) {
+    throw new appError_default(
+      status8.BAD_REQUEST,
+      "Course image could not be uploaded"
+    );
+  }
+  return {
+    imageUrl: uploaded.secure_url,
+    imagePublicId: uploaded.public_id
+  };
+};
+var destroyCourseImage = async (publicId) => {
+  if (!publicId) {
+    return;
+  }
+  try {
+    await cloudinary.uploader.destroy(publicId);
+  } catch (error) {
+    console.log("Course image could not be removed from Cloudinary", error);
+  }
+};
+var createCourse = async (instructorId, payload) => {
+  const image = await uploadCourseImage(payload.image);
+  return await prisma.course.create({
+    data: {
+      title: payload.title,
+      description: payload.description,
+      category: payload.category,
+      price: payload.price,
+      capacity: payload.capacity,
+      startDate: payload.startDate,
+      imageUrl: image?.imageUrl ?? null,
+      imagePublicId: image?.imagePublicId ?? null,
+      instructor: { connect: { id: instructorId } }
+    },
+    select: courseSelect
+  });
+};
+var updateCourse = async (instructorId, courseId, payload) => {
+  const course = await prisma.course.findUnique({
+    where: { id: courseId },
+    select: {
+      id: true,
+      instructorId: true,
+      seatsTaken: true,
+      imagePublicId: true
+    }
+  });
+  if (!course) {
+    throw new appError_default(status8.NOT_FOUND, "Course not found");
+  }
+  if (course.instructorId !== instructorId) {
+    throw new appError_default(status8.FORBIDDEN, "You can only edit your own courses");
+  }
+  if (payload.capacity !== void 0 && payload.capacity < course.seatsTaken) {
+    throw new appError_default(
+      status8.BAD_REQUEST,
+      `Capacity cannot be less than seats already taken (${course.seatsTaken})`
+    );
+  }
+  const image = await uploadCourseImage(payload.image);
+  const data = {};
+  if (payload.title !== void 0) data.title = payload.title;
+  if (payload.description !== void 0) data.description = payload.description;
+  if (payload.category !== void 0) data.category = payload.category;
+  if (payload.price !== void 0) data.price = payload.price;
+  if (payload.capacity !== void 0) data.capacity = payload.capacity;
+  if (payload.startDate !== void 0) data.startDate = payload.startDate;
+  if (image) {
+    data.imageUrl = image.imageUrl;
+    data.imagePublicId = image.imagePublicId;
+  }
+  if (Object.keys(data).length === 0) {
+    return await getCourseById(course.id);
+  }
+  const updated = await prisma.course.update({
+    where: { id: course.id },
+    data,
+    select: courseSelect
+  });
+  if (image && course.imagePublicId) {
+    await destroyCourseImage(course.imagePublicId);
+  }
+  return updated;
+};
+var deleteCourse = async (instructorId, courseId) => {
+  const course = await prisma.course.findUnique({
+    where: { id: courseId },
+    select: { id: true, title: true, instructorId: true, imagePublicId: true }
+  });
+  if (!course) {
+    throw new appError_default(status8.NOT_FOUND, "Course not found");
+  }
+  if (course.instructorId !== instructorId) {
+    throw new appError_default(
+      status8.FORBIDDEN,
+      "You can only delete your own courses"
+    );
+  }
+  const enrollmentCount = await prisma.enrollment.count({
+    where: { courseId: course.id }
+  });
+  if (enrollmentCount > 0) {
+    throw new appError_default(
+      status8.CONFLICT,
+      "A course with enrollments cannot be deleted"
+    );
+  }
+  await prisma.course.delete({ where: { id: course.id } });
+  await destroyCourseImage(course.imagePublicId);
+  return { id: course.id, title: course.title };
+};
+var CourseService = {
+  listCourses,
+  getCourseById,
+  getMyCourses,
+  createCourse,
+  updateCourse,
+  deleteCourse
+};
+
+// src/app/modules/course/course.controller.ts
+var listCourses2 = catchAsync(async (req, res) => {
+  const result = await CourseService.listCourses(req.query);
+  sendResponse_default(res, {
+    message: "Courses fetched successfully",
+    data: result.data,
+    meta: result.meta
+  });
+});
+var getCourseById2 = catchAsync(async (req, res) => {
+  const result = await CourseService.getCourseById(req.params.id);
+  sendResponse_default(res, {
+    message: "Course fetched successfully",
+    data: result
+  });
+});
+var getMyCourses2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await CourseService.getMyCourses(user.id);
+  sendResponse_default(res, {
+    message: "Your courses fetched successfully",
+    data: result
+  });
+});
+var createCourse2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await CourseService.createCourse(user.id, req.body);
+  sendResponse_default(res, {
+    status: status9.CREATED,
+    message: "Course created successfully",
+    data: result
+  });
+});
+var updateCourse2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await CourseService.updateCourse(
+    user.id,
+    req.params.id,
+    req.body
+  );
+  sendResponse_default(res, {
+    message: "Course updated successfully",
+    data: result
+  });
+});
+var deleteCourse2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await CourseService.deleteCourse(
+    user.id,
+    req.params.id
+  );
+  sendResponse_default(res, {
+    message: "Course deleted successfully",
+    data: result
+  });
+});
+var CourseController = {
+  listCourses: listCourses2,
+  getCourseById: getCourseById2,
+  getMyCourses: getMyCourses2,
+  createCourse: createCourse2,
+  updateCourse: updateCourse2,
+  deleteCourse: deleteCourse2
+};
+
+// src/app/modules/course/course.route.ts
+var router3 = Router3();
+router3.get("/", CourseController.listCourses);
+router3.get(
+  "/instructor/mine",
+  auth_default(Role.INSTRUCTOR),
+  CourseController.getMyCourses
+);
+router3.get("/:id", CourseController.getCourseById);
+router3.post(
+  "/",
+  auth_default(Role.INSTRUCTOR),
+  multer_default.single("image"),
+  mergeMulterPayload_default("image"),
+  validateRequest_default(createCourseSchema),
+  CourseController.createCourse
+);
+router3.patch(
+  "/:id",
+  auth_default(Role.INSTRUCTOR),
+  multer_default.single("image"),
+  mergeMulterPayload_default("image"),
+  validateRequest_default(updateCourseSchema),
+  CourseController.updateCourse
+);
+router3.delete("/:id", auth_default(Role.INSTRUCTOR), CourseController.deleteCourse);
+var CourseRoutes = router3;
+
+// src/app/modules/user/user.route.ts
+import { Router as Router4 } from "express";
+
 // src/app/modules/user/user.service.ts
+import status10 from "http-status";
 var getMyProfile = async (userId) => {
   const userProfile = await prisma.user.findUnique({
     where: { id: userId },
     omit: { passwordHash: true }
   });
   if (!userProfile) {
-    throw new appError_default(status8.NOT_FOUND, "User profile not found");
+    throw new appError_default(status10.NOT_FOUND, "User profile not found");
   }
   return userProfile;
 };
@@ -1644,7 +2019,7 @@ var updateProfile = async (user, payload) => {
       where: { email }
     });
     if (isEmailTaken) {
-      throw new appError_default(status8.CONFLICT, "This email is already in use");
+      throw new appError_default(status10.CONFLICT, "This email is already in use");
     }
   }
   const updatedUser = await prisma.user.update({
@@ -1663,11 +2038,11 @@ var changePassword = async (user, payload) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status8.NOT_FOUND, "User not found");
+    throw new appError_default(status10.NOT_FOUND, "User not found");
   }
   if (!existingUser.passwordHash) {
     throw new appError_default(
-      status8.BAD_REQUEST,
+      status10.BAD_REQUEST,
       "No password is set for this account"
     );
   }
@@ -1676,7 +2051,7 @@ var changePassword = async (user, payload) => {
     existingUser.passwordHash
   );
   if (!isCurrentPasswordValid) {
-    throw new appError_default(status8.UNAUTHORIZED, "Current password is incorrect");
+    throw new appError_default(status10.UNAUTHORIZED, "Current password is incorrect");
   }
   const hashedPassword = await hashPassword(new_password);
   await prisma.user.update({
@@ -1690,13 +2065,13 @@ var updateAvatar = async (user, avatar) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status8.NOT_FOUND, "User not found");
+    throw new appError_default(status10.NOT_FOUND, "User not found");
   }
   const avatarDetails = await uploadImage_default(avatar.buffer, {
     folder: "profile/avatar"
   });
   if (!avatarDetails) {
-    throw new appError_default(status8.BAD_REQUEST, "Avatar file is required");
+    throw new appError_default(status10.BAD_REQUEST, "Avatar file is required");
   }
   await prisma.user.update({
     where: { id: user.id },
@@ -1760,36 +2135,36 @@ var UserController = {
 };
 
 // src/app/modules/user/user.schema.ts
-import z4 from "zod";
-var passwordField2 = z4.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
-var updateProfileSchema = z4.object({
-  name: z4.string("Name must be string").min(1, "Name can't be empty").optional(),
-  email: z4.email("Invalid email format").optional()
+import z5 from "zod";
+var passwordField2 = z5.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
+var updateProfileSchema = z5.object({
+  name: z5.string("Name must be string").min(1, "Name can't be empty").optional(),
+  email: z5.email("Invalid email format").optional()
 });
-var changePasswordSchema = z4.object({
-  current_password: z4.string("Current password is required"),
+var changePasswordSchema = z5.object({
+  current_password: z5.string("Current password is required"),
   new_password: passwordField2
 });
-var updateAvatarSchema = z4.object({
+var updateAvatarSchema = z5.object({
   avatar: multerFileSchema
 });
 
 // src/app/modules/user/user.route.ts
-var router3 = Router3();
-router3.get("/me", auth_default(), UserController.getMyProfile);
-router3.patch(
+var router4 = Router4();
+router4.get("/me", auth_default(), UserController.getMyProfile);
+router4.patch(
   "/me",
   auth_default(),
   validateRequest_default(updateProfileSchema),
   UserController.updateProfile
 );
-router3.patch(
+router4.patch(
   "/me/password",
   auth_default(),
   validateRequest_default(changePasswordSchema),
   UserController.changePassword
 );
-router3.patch(
+router4.patch(
   "/me/avatar",
   auth_default(),
   multer_default.single("avatar"),
@@ -1797,7 +2172,7 @@ router3.patch(
   validateRequest_default(updateAvatarSchema),
   UserController.updateAvatar
 );
-var UserRoutes = router3;
+var UserRoutes = router4;
 
 // src/app.ts
 var app = express();
@@ -1814,6 +2189,7 @@ app.use(cookieParser());
 app.use("/api/v1/auth", AuthRoutes);
 app.use("/api/v1/users", UserRoutes);
 app.use("/api/v1/admin", AdminRoutes);
+app.use("/api/v1/courses", CourseRoutes);
 app.get("/", async (_, res) => {
   res.status(200).json({
     success: true,
