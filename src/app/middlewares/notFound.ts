@@ -3,8 +3,9 @@ import httpStatus from "http-status";
 
 export const notFound = (req: Request, res: Response) => {
 	res.status(httpStatus.NOT_FOUND).json({
+		success: false,
+		errorName: "NotFound",
 		message: "Route not found",
 		path: req.originalUrl,
-		date: new Date(),
 	});
 };

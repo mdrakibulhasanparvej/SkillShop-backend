@@ -274,10 +274,12 @@ var errorHandler = async (err, _, res, __) => {
     statusCode = status.BAD_REQUEST;
     errorStack = err.stack;
     if (err.code === "P2002") {
+      statusCode = status.CONFLICT;
       message = "Duplicate Key Error";
     } else if (err.code === "P2003") {
       message = "Foreign key constraint failed";
     } else if (err.code === "P2025") {
+      statusCode = status.NOT_FOUND;
       message = "An operation failed because it depends on one or more records that were required but not found.";
     }
   } else if (err instanceof prismaNamespace_exports.PrismaClientInitializationError) {
@@ -332,9 +334,10 @@ var globalErrorHandler_default = errorHandler;
 import httpStatus from "http-status";
 var notFound = (req, res) => {
   res.status(httpStatus.NOT_FOUND).json({
+    success: false,
+    errorName: "NotFound",
     message: "Route not found",
-    path: req.originalUrl,
-    date: /* @__PURE__ */ new Date()
+    path: req.originalUrl
   });
 };
 
@@ -421,7 +424,7 @@ var auth = (...roles) => {
     }
     if (!user.isVerified) {
       throw new appError_default(
-        status2.BAD_REQUEST,
+        status2.FORBIDDEN,
         "Your account is not verified. Please verify your account to access this resource."
       );
     }
@@ -601,6 +604,18 @@ var revokeSession = async (userId) => {
   } catch {
   }
 };
+var logout = async (refreshToken) => {
+  if (!refreshToken) {
+    return;
+  }
+  const decoded = verifyToken(refreshToken, config_default.jwt_refresh_secret);
+  if (!decoded.success || !decoded.data) {
+    return;
+  }
+  if (await isCurrentRefreshToken(decoded.data.id, refreshToken)) {
+    await revokeSession(decoded.data.id);
+  }
+};
 var signAccessToken = (payload) => {
   return signToken(payload, config_default.jwt_access_secret, config_default.jwt_access_time);
 };
@@ -770,6 +785,12 @@ var login = async (payload) => {
     throw new appError_default(
       status5.FORBIDDEN,
       "Your account has been blocked. please contact support"
+    );
+  }
+  if (!user.isVerified) {
+    throw new appError_default(
+      status5.FORBIDDEN,
+      "Please verify your email before logging in"
     );
   }
   if (!user.passwordHash) {
@@ -1079,6 +1100,7 @@ var AuthService = {
   resetPassword,
   refreshSession,
   revokeSession,
+  logout,
   getMe
 };
 
@@ -1108,7 +1130,7 @@ var REFRESH_TOKEN_MAX_AGE = ttlToMs(config_default.jwt_refresh_time, 7 * DAY);
 var sessionCookieOptions = () => ({
   httpOnly: true,
   secure: config_default.environment !== "development",
-  sameSite: config_default.environment === "development" ? "lax" : "none",
+  sameSite: "lax",
   path: "/"
 });
 var setSessionCookies = (res, tokens) => {
@@ -1198,10 +1220,9 @@ var refreshSession2 = catchAsync(async (req, res) => {
     data: { user: result.user }
   });
 });
-var logout = catchAsync(async (req, res) => {
-  if (req.user?.id) {
-    await AuthService.revokeSession(req.user.id);
-  }
+var logout2 = catchAsync(async (req, res) => {
+  const refreshToken = req.cookies?.refresh_token;
+  await AuthService.logout(refreshToken);
   const options = sessionCookieOptions();
   res.clearCookie("access_token", options);
   res.clearCookie("refresh_token", options);
@@ -1226,7 +1247,7 @@ var AuthController = {
   forgotPassword: forgotPassword2,
   resetPassword: resetPassword2,
   refreshSession: refreshSession2,
-  logout,
+  logout: logout2,
   getMe: getMe2
 };
 
@@ -1299,7 +1320,7 @@ router.post(
   AuthController.resetPassword
 );
 router.post("/refresh", AuthController.refreshSession);
-router.post("/logout", auth_default(), AuthController.logout);
+router.post("/logout", AuthController.logout);
 router.get("/me", auth_default(), AuthController.getMe);
 var AuthRoutes = router;
 

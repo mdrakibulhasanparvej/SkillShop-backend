@@ -29,10 +29,12 @@ const errorHandler = async (
 		statusCode = status.BAD_REQUEST;
 		errorStack = err.stack;
 		if (err.code === "P2002") {
+			statusCode = status.CONFLICT;
 			message = "Duplicate Key Error";
 		} else if (err.code === "P2003") {
 			message = "Foreign key constraint failed";
 		} else if (err.code === "P2025") {
+			statusCode = status.NOT_FOUND;
 			message =
 				"An operation failed because it depends on one or more records that were required but not found.";
 		}

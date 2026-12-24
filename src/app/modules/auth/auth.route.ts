@@ -55,7 +55,8 @@ router.post(
 // refresh needs no auth() guard — the access token may already be expired
 router.post("/refresh", AuthController.refreshSession);
 
-router.post("/logout", auth(), AuthController.logout);
+// public: clears cookies even when the access token has already expired
+router.post("/logout", AuthController.logout);
 
 router.get("/me", auth(), AuthController.getMe);
 

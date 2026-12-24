@@ -89,6 +89,27 @@ const revokeSession = async (userId: string) => {
 	}
 };
 
+/**
+ * Logout helper: verifies the refresh token from the cookie and revokes the
+ * tracked session only when it is the current one. Never throws — logout must
+ * always succeed and clear the cookies.
+ */
+const logout = async (refreshToken: string | undefined) => {
+	if (!refreshToken) {
+		return;
+	}
+
+	const decoded = verifyToken(refreshToken, config.jwt_refresh_secret);
+
+	if (!decoded.success || !decoded.data) {
+		return;
+	}
+
+	if (await isCurrentRefreshToken(decoded.data.id, refreshToken)) {
+		await revokeSession(decoded.data.id);
+	}
+};
+
 const signAccessToken = (payload: IJwtPayload) => {
 	return signToken(payload, config.jwt_access_secret, config.jwt_access_time);
 };
@@ -305,6 +326,13 @@ const login = async (payload: TLoginPayload) => {
 		throw new AppError(
 			status.FORBIDDEN,
 			"Your account has been blocked. please contact support",
+		);
+	}
+
+	if (!user.isVerified) {
+		throw new AppError(
+			status.FORBIDDEN,
+			"Please verify your email before logging in",
 		);
 	}
 
@@ -706,5 +734,6 @@ export const AuthService = {
 	resetPassword,
 	refreshSession,
 	revokeSession,
+	logout,
 	getMe,
 };

@@ -36,11 +36,13 @@ const ttlToMs = (value: string | number | undefined, fallback: number) => {
 const ACCESS_TOKEN_MAX_AGE = ttlToMs(config.jwt_access_time, 1 * DAY);
 const REFRESH_TOKEN_MAX_AGE = ttlToMs(config.jwt_refresh_time, 7 * DAY);
 
+// The browser only talks to the Next.js origin (`/api/*` is rewritten to this
+// server), so the cookie is first-party and `sameSite: "lax"` works in every
+// environment. `secure` is on outside local development (HTTPS required).
 const sessionCookieOptions = () => ({
 	httpOnly: true,
 	secure: config.environment !== "development",
-	sameSite:
-		config.environment === "development" ? ("lax" as const) : ("none" as const),
+	sameSite: "lax" as const,
 	path: "/",
 });
 
@@ -168,10 +170,10 @@ const refreshSession = catchAsync(async (req, res) => {
 });
 
 const logout = catchAsync(async (req, res) => {
-	// kills the tracked refresh token so the session can't be resumed
-	if (req.user?.id) {
-		await AuthService.revokeSession(req.user.id);
-	}
+	// public on purpose: an expired access token must not stop a user from
+	// clearing their cookies. The refresh token (if any) is revoked server-side.
+	const refreshToken = req.cookies?.refresh_token as string | undefined;
+	await AuthService.logout(refreshToken);
 
 	const options = sessionCookieOptions();
 

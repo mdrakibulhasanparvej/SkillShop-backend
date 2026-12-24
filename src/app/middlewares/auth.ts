@@ -66,7 +66,7 @@ const auth = (...roles: Role[]) => {
 
 		if (!user.isVerified) {
 			throw new AppError(
-				status.BAD_REQUEST,
+				status.FORBIDDEN,
 				"Your account is not verified. Please verify your account to access this resource.",
 			);
 		}
