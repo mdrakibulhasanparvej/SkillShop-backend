@@ -20,4 +20,6 @@ router.patch(
 	AdminController.updateUser,
 );
 
+router.get("/payments", AdminController.listPayments);
+
 export const AdminRoutes = router;

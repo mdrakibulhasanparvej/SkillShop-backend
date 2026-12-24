@@ -503,6 +503,11 @@ var updateUserSchema = z.object(
     message: "Provide role or isBlocked to update"
   }
 );
+var listPaymentsQuerySchema = z.object({
+  status: z.enum(["PENDING", "PAID", "APPROVED", "COMPLETED", "CANCELLED"]).optional(),
+  page: z.coerce.number().int().min(1).optional().default(1),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(20)
+});
 
 // src/app/modules/admin/admin.service.ts
 var DEFAULT_PAGE_LIMIT = 10;
@@ -623,9 +628,54 @@ var updateUser = async (actor, userId, payload) => {
   });
   return { ...updated, isSelf, isProtected };
 };
+var adminPaymentSelect = {
+  id: true,
+  amount: true,
+  status: true,
+  transactionId: true,
+  valId: true,
+  paidAt: true,
+  createdAt: true,
+  student: { select: { id: true, name: true, email: true } },
+  course: { select: { id: true, title: true } }
+};
+var listPayments = async (rawQuery) => {
+  const parsed = listPaymentsQuerySchema.safeParse(rawQuery);
+  if (!parsed.success) {
+    throw new appError_default(
+      status4.BAD_REQUEST,
+      parsed.error.issues.map((issue) => {
+        const field = issue.path.length > 0 ? issue.path.join(".") : "query";
+        return `${field}: ${issue.message}`;
+      }).join("; ")
+    );
+  }
+  const { status: paymentStatus, page, limit } = parsed.data;
+  const where = paymentStatus ? { status: paymentStatus } : {};
+  const [payments, total] = await Promise.all([
+    prisma.enrollment.findMany({
+      where,
+      select: adminPaymentSelect,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * limit,
+      take: limit
+    }),
+    prisma.enrollment.count({ where })
+  ]);
+  return {
+    data: payments,
+    meta: {
+      page,
+      limit,
+      dataCount: total,
+      totalPages: Math.ceil(total / limit) || 1
+    }
+  };
+};
 var AdminService = {
   listUsers,
-  updateUser
+  updateUser,
+  listPayments
 };
 
 // src/app/modules/admin/admin.controller.ts
@@ -647,9 +697,18 @@ var updateUser2 = catchAsync(async (req, res) => {
     data: result
   });
 });
+var listPayments2 = catchAsync(async (req, res) => {
+  const result = await AdminService.listPayments(req.query);
+  sendResponse_default(res, {
+    message: "Payments fetched successfully",
+    data: result.data,
+    meta: result.meta
+  });
+});
 var AdminController = {
   listUsers: listUsers2,
-  updateUser: updateUser2
+  updateUser: updateUser2,
+  listPayments: listPayments2
 };
 
 // src/app/modules/admin/admin.route.ts
@@ -661,6 +720,7 @@ router.patch(
   validateRequest_default(updateUserSchema),
   AdminController.updateUser
 );
+router.get("/payments", AdminController.listPayments);
 var AdminRoutes = router;
 
 // src/app/modules/auth/auth.route.ts
@@ -2664,18 +2724,389 @@ router5.post(
 );
 var PaymentRoutes = router5;
 
-// src/app/modules/user/user.route.ts
+// src/app/modules/review/review.route.ts
 import { Router as Router6 } from "express";
 
-// src/app/modules/user/user.service.ts
+// src/app/modules/review/review.controller.ts
+import status16 from "http-status";
+
+// src/app/modules/review/review.service.ts
 import status15 from "http-status";
+var reviewSelect = {
+  id: true,
+  studentId: true,
+  courseId: true,
+  rating: true,
+  comment: true,
+  createdAt: true,
+  updatedAt: true,
+  student: { select: { id: true, name: true, avatarUrl: true } }
+};
+var myReviewSelect = {
+  ...reviewSelect,
+  course: { select: { id: true, title: true, imageUrl: true } }
+};
+var listByCourse = async (courseId) => {
+  const course = await prisma.course.findUnique({
+    where: { id: courseId },
+    select: { id: true }
+  });
+  if (!course) {
+    throw new appError_default(status15.NOT_FOUND, "Course not found");
+  }
+  return await prisma.review.findMany({
+    where: { courseId },
+    select: reviewSelect,
+    orderBy: { createdAt: "desc" }
+  });
+};
+var listMine = async (studentId) => {
+  return await prisma.review.findMany({
+    where: { studentId },
+    select: myReviewSelect,
+    orderBy: { createdAt: "desc" }
+  });
+};
+var createReview = async (studentId, courseId, payload) => {
+  const course = await prisma.course.findUnique({
+    where: { id: courseId },
+    select: { id: true }
+  });
+  if (!course) {
+    throw new appError_default(status15.NOT_FOUND, "Course not found");
+  }
+  const enrollment = await prisma.enrollment.findFirst({
+    where: {
+      studentId,
+      courseId,
+      status: { in: ["APPROVED", "COMPLETED"] }
+    },
+    select: { id: true }
+  });
+  if (!enrollment) {
+    throw new appError_default(
+      status15.FORBIDDEN,
+      "You can review a course only after your enrollment is approved or completed"
+    );
+  }
+  const existing = await prisma.review.findUnique({
+    where: { studentId_courseId: { studentId, courseId } },
+    select: { id: true }
+  });
+  if (existing) {
+    throw new appError_default(
+      status15.CONFLICT,
+      "You have already reviewed this course"
+    );
+  }
+  try {
+    return await prisma.review.create({
+      data: {
+        studentId,
+        courseId,
+        rating: payload.rating,
+        comment: payload.comment
+      },
+      select: reviewSelect
+    });
+  } catch (error) {
+    if (error instanceof prismaNamespace_exports.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw new appError_default(
+        status15.CONFLICT,
+        "You have already reviewed this course"
+      );
+    }
+    throw error;
+  }
+};
+var updateReview = async (studentId, reviewId, payload) => {
+  const review = await prisma.review.findUnique({
+    where: { id: reviewId },
+    select: { id: true, studentId: true }
+  });
+  if (!review) {
+    throw new appError_default(status15.NOT_FOUND, "Review not found");
+  }
+  if (review.studentId !== studentId) {
+    throw new appError_default(status15.FORBIDDEN, "You can only edit your own review");
+  }
+  const data = {};
+  if (payload.rating !== void 0) data.rating = payload.rating;
+  if (payload.comment !== void 0) data.comment = payload.comment;
+  return await prisma.review.update({
+    where: { id: review.id },
+    data,
+    select: reviewSelect
+  });
+};
+var deleteReview = async (studentId, reviewId) => {
+  const review = await prisma.review.findUnique({
+    where: { id: reviewId },
+    select: { id: true, studentId: true }
+  });
+  if (!review) {
+    throw new appError_default(status15.NOT_FOUND, "Review not found");
+  }
+  if (review.studentId !== studentId) {
+    throw new appError_default(status15.FORBIDDEN, "You can only delete your own review");
+  }
+  await prisma.review.delete({ where: { id: review.id } });
+  return { id: review.id };
+};
+var ReviewService = {
+  listByCourse,
+  listMine,
+  createReview,
+  updateReview,
+  deleteReview
+};
+
+// src/app/modules/review/review.controller.ts
+var listByCourse2 = catchAsync(async (req, res) => {
+  const result = await ReviewService.listByCourse(
+    req.params.courseId
+  );
+  sendResponse_default(res, {
+    message: "Reviews fetched successfully",
+    data: result
+  });
+});
+var listMine2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await ReviewService.listMine(user.id);
+  sendResponse_default(res, {
+    message: "Your reviews fetched successfully",
+    data: result
+  });
+});
+var createReview2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await ReviewService.createReview(
+    user.id,
+    req.params.courseId,
+    req.body
+  );
+  sendResponse_default(res, {
+    status: status16.CREATED,
+    message: "Review created successfully",
+    data: result
+  });
+});
+var updateReview2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await ReviewService.updateReview(
+    user.id,
+    req.params.id,
+    req.body
+  );
+  sendResponse_default(res, {
+    message: "Review updated successfully",
+    data: result
+  });
+});
+var deleteReview2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await ReviewService.deleteReview(
+    user.id,
+    req.params.id
+  );
+  sendResponse_default(res, {
+    message: "Review deleted successfully",
+    data: result
+  });
+});
+var ReviewController = {
+  listByCourse: listByCourse2,
+  listMine: listMine2,
+  createReview: createReview2,
+  updateReview: updateReview2,
+  deleteReview: deleteReview2
+};
+
+// src/app/modules/review/review.schema.ts
+import z7 from "zod";
+var reviewFields = {
+  rating: z7.coerce.number("Rating must be a number").int("Rating must be a whole number").min(1, "Rating must be between 1 and 5").max(5, "Rating must be between 1 and 5"),
+  comment: z7.string("Comment is required").trim().min(2, "Comment must be at least 2 characters").max(1e3, "Comment can't be more than 1000 characters")
+};
+var createReviewSchema = z7.object(reviewFields, {
+  message: "Please provide a valid object"
+});
+var updateReviewSchema = z7.object(
+  {
+    rating: reviewFields.rating.optional(),
+    comment: reviewFields.comment.optional()
+  },
+  "Please provide a valid object"
+).refine(
+  (payload) => payload.rating !== void 0 || payload.comment !== void 0,
+  { message: "Provide rating or comment to update" }
+);
+
+// src/app/modules/review/review.route.ts
+var router6 = Router6();
+router6.get("/courses/:courseId/reviews", ReviewController.listByCourse);
+router6.post(
+  "/courses/:courseId/reviews",
+  auth_default(Role.STUDENT),
+  validateRequest_default(createReviewSchema),
+  ReviewController.createReview
+);
+router6.get("/reviews/mine", auth_default(Role.STUDENT), ReviewController.listMine);
+router6.patch(
+  "/reviews/:id",
+  auth_default(Role.STUDENT),
+  validateRequest_default(updateReviewSchema),
+  ReviewController.updateReview
+);
+router6.delete(
+  "/reviews/:id",
+  auth_default(Role.STUDENT),
+  ReviewController.deleteReview
+);
+var ReviewRoutes = router6;
+
+// src/app/modules/stats/stats.route.ts
+import { Router as Router7 } from "express";
+
+// src/app/modules/stats/stats.service.ts
+var ALL_STATUSES = [
+  "PENDING",
+  "PAID",
+  "APPROVED",
+  "COMPLETED",
+  "CANCELLED"
+];
+var PAID_STATUSES = ["PAID", "APPROVED", "COMPLETED"];
+var toStatusCounts = (rows) => {
+  const counts = new Map(
+    ALL_STATUSES.map((status18) => [status18, 0])
+  );
+  for (const row of rows) {
+    counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
+  }
+  return ALL_STATUSES.map((status18) => ({
+    status: status18,
+    count: counts.get(status18) ?? 0
+  }));
+};
+var sumRevenue = (rows) => {
+  const total = rows.filter((row) => PAID_STATUSES.includes(row.status)).reduce((sum, row) => sum + Number(row.amount), 0);
+  return Number(total.toFixed(2));
+};
+var getStudentStats = async (studentId) => {
+  const [enrollments, reviews] = await Promise.all([
+    prisma.enrollment.findMany({
+      where: { studentId },
+      select: { status: true }
+    }),
+    prisma.review.count({ where: { studentId } })
+  ]);
+  const byStatus = toStatusCounts(enrollments);
+  const countOf = (status18) => byStatus.find((item) => item.status === status18)?.count ?? 0;
+  return {
+    totals: {
+      enrollments: enrollments.length,
+      approved: countOf("APPROVED"),
+      completed: countOf("COMPLETED"),
+      reviews
+    },
+    byStatus
+  };
+};
+var getInstructorStats = async (instructorId) => {
+  const [courses, enrollments] = await Promise.all([
+    prisma.course.count({ where: { instructorId } }),
+    prisma.enrollment.findMany({
+      where: { course: { instructorId } },
+      select: { status: true, amount: true, studentId: true }
+    })
+  ]);
+  return {
+    totals: {
+      courses,
+      students: new Set(enrollments.map((item) => item.studentId)).size,
+      revenue: sumRevenue(enrollments),
+      pendingApprovals: enrollments.filter((item) => item.status === "PAID").length
+    },
+    byStatus: toStatusCounts(enrollments)
+  };
+};
+var getAdminStats = async () => {
+  const [users, courses, enrollments] = await Promise.all([
+    prisma.user.count(),
+    prisma.course.count(),
+    prisma.enrollment.findMany({ select: { status: true, amount: true } })
+  ]);
+  return {
+    totals: {
+      users,
+      courses,
+      enrollments: enrollments.length,
+      revenue: sumRevenue(enrollments)
+    },
+    byStatus: toStatusCounts(enrollments)
+  };
+};
+var StatsService = {
+  getStudentStats,
+  getInstructorStats,
+  getAdminStats
+};
+
+// src/app/modules/stats/stats.controller.ts
+var getStudentStats2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await StatsService.getStudentStats(user.id);
+  sendResponse_default(res, {
+    message: "Student stats fetched successfully",
+    data: result
+  });
+});
+var getInstructorStats2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await StatsService.getInstructorStats(user.id);
+  sendResponse_default(res, {
+    message: "Instructor stats fetched successfully",
+    data: result
+  });
+});
+var getAdminStats2 = catchAsync(async (_, res) => {
+  const result = await StatsService.getAdminStats();
+  sendResponse_default(res, {
+    message: "Admin stats fetched successfully",
+    data: result
+  });
+});
+var StatsController = {
+  getStudentStats: getStudentStats2,
+  getInstructorStats: getInstructorStats2,
+  getAdminStats: getAdminStats2
+};
+
+// src/app/modules/stats/stats.route.ts
+var router7 = Router7();
+router7.get("/student", auth_default(Role.STUDENT), StatsController.getStudentStats);
+router7.get(
+  "/instructor",
+  auth_default(Role.INSTRUCTOR),
+  StatsController.getInstructorStats
+);
+router7.get("/admin", auth_default(Role.ADMIN), StatsController.getAdminStats);
+var StatsRoutes = router7;
+
+// src/app/modules/user/user.route.ts
+import { Router as Router8 } from "express";
+
+// src/app/modules/user/user.service.ts
+import status17 from "http-status";
 var getMyProfile = async (userId) => {
   const userProfile = await prisma.user.findUnique({
     where: { id: userId },
     omit: { passwordHash: true }
   });
   if (!userProfile) {
-    throw new appError_default(status15.NOT_FOUND, "User profile not found");
+    throw new appError_default(status17.NOT_FOUND, "User profile not found");
   }
   return userProfile;
 };
@@ -2686,7 +3117,7 @@ var updateProfile = async (user, payload) => {
       where: { email }
     });
     if (isEmailTaken) {
-      throw new appError_default(status15.CONFLICT, "This email is already in use");
+      throw new appError_default(status17.CONFLICT, "This email is already in use");
     }
   }
   const updatedUser = await prisma.user.update({
@@ -2705,11 +3136,11 @@ var changePassword = async (user, payload) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status15.NOT_FOUND, "User not found");
+    throw new appError_default(status17.NOT_FOUND, "User not found");
   }
   if (!existingUser.passwordHash) {
     throw new appError_default(
-      status15.BAD_REQUEST,
+      status17.BAD_REQUEST,
       "No password is set for this account"
     );
   }
@@ -2718,7 +3149,7 @@ var changePassword = async (user, payload) => {
     existingUser.passwordHash
   );
   if (!isCurrentPasswordValid) {
-    throw new appError_default(status15.UNAUTHORIZED, "Current password is incorrect");
+    throw new appError_default(status17.UNAUTHORIZED, "Current password is incorrect");
   }
   const hashedPassword = await hashPassword(new_password);
   await prisma.user.update({
@@ -2732,13 +3163,13 @@ var updateAvatar = async (user, avatar) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status15.NOT_FOUND, "User not found");
+    throw new appError_default(status17.NOT_FOUND, "User not found");
   }
   const avatarDetails = await uploadImage_default(avatar.buffer, {
     folder: "profile/avatar"
   });
   if (!avatarDetails) {
-    throw new appError_default(status15.BAD_REQUEST, "Avatar file is required");
+    throw new appError_default(status17.BAD_REQUEST, "Avatar file is required");
   }
   await prisma.user.update({
     where: { id: user.id },
@@ -2802,36 +3233,36 @@ var UserController = {
 };
 
 // src/app/modules/user/user.schema.ts
-import z7 from "zod";
-var passwordField2 = z7.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
-var updateProfileSchema = z7.object({
-  name: z7.string("Name must be string").min(1, "Name can't be empty").optional(),
-  email: z7.email("Invalid email format").optional()
+import z8 from "zod";
+var passwordField2 = z8.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
+var updateProfileSchema = z8.object({
+  name: z8.string("Name must be string").min(1, "Name can't be empty").optional(),
+  email: z8.email("Invalid email format").optional()
 });
-var changePasswordSchema = z7.object({
-  current_password: z7.string("Current password is required"),
+var changePasswordSchema = z8.object({
+  current_password: z8.string("Current password is required"),
   new_password: passwordField2
 });
-var updateAvatarSchema = z7.object({
+var updateAvatarSchema = z8.object({
   avatar: multerFileSchema
 });
 
 // src/app/modules/user/user.route.ts
-var router6 = Router6();
-router6.get("/me", auth_default(), UserController.getMyProfile);
-router6.patch(
+var router8 = Router8();
+router8.get("/me", auth_default(), UserController.getMyProfile);
+router8.patch(
   "/me",
   auth_default(),
   validateRequest_default(updateProfileSchema),
   UserController.updateProfile
 );
-router6.patch(
+router8.patch(
   "/me/password",
   auth_default(),
   validateRequest_default(changePasswordSchema),
   UserController.changePassword
 );
-router6.patch(
+router8.patch(
   "/me/avatar",
   auth_default(),
   multer_default.single("avatar"),
@@ -2839,7 +3270,7 @@ router6.patch(
   validateRequest_default(updateAvatarSchema),
   UserController.updateAvatar
 );
-var UserRoutes = router6;
+var UserRoutes = router8;
 
 // src/app.ts
 var app = express();
@@ -2859,6 +3290,8 @@ app.use("/api/v1/admin", AdminRoutes);
 app.use("/api/v1/courses", CourseRoutes);
 app.use("/api/v1/enrollments", EnrollmentRoutes);
 app.use("/api/v1/payments", PaymentRoutes);
+app.use("/api/v1/stats", StatsRoutes);
+app.use("/api/v1", ReviewRoutes);
 app.get("/", async (_, res) => {
   res.status(200).json({
     success: true,

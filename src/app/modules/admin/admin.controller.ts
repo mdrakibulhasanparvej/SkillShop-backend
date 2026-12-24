@@ -26,7 +26,18 @@ const updateUser = catchAsync(async (req, res) => {
 	});
 });
 
+const listPayments = catchAsync(async (req, res) => {
+	const result = await AdminService.listPayments(req.query);
+
+	sendResponse(res, {
+		message: "Payments fetched successfully",
+		data: result.data,
+		meta: result.meta,
+	});
+});
+
 export const AdminController = {
 	listUsers,
 	updateUser,
+	listPayments,
 };

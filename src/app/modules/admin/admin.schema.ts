@@ -27,5 +27,15 @@ export const updateUserSchema = z
 		},
 	);
 
+/** Query string of GET /admin/payments. */
+export const listPaymentsQuerySchema = z.object({
+	status: z
+		.enum(["PENDING", "PAID", "APPROVED", "COMPLETED", "CANCELLED"])
+		.optional(),
+	page: z.coerce.number().int().min(1).optional().default(1),
+	limit: z.coerce.number().int().min(1).max(100).optional().default(20),
+});
+
 export type TListUsersQuery = z.infer<typeof listUsersQuerySchema>;
 export type TUpdateUserPayload = z.infer<typeof updateUserSchema>;
+export type TListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;

@@ -13,6 +13,8 @@ import { AuthRoutes } from "./app/modules/auth/auth.route";
 import { CourseRoutes } from "./app/modules/course/course.route";
 import { EnrollmentRoutes } from "./app/modules/enrollment/enrollment.route";
 import { PaymentRoutes } from "./app/modules/payment/payment.route";
+import { ReviewRoutes } from "./app/modules/review/review.route";
+import { StatsRoutes } from "./app/modules/stats/stats.route";
 import { UserRoutes } from "./app/modules/user/user.route";
 
 const app: Application = express();
@@ -39,6 +41,8 @@ app.use("/api/v1/admin", AdminRoutes);
 app.use("/api/v1/courses", CourseRoutes);
 app.use("/api/v1/enrollments", EnrollmentRoutes);
 app.use("/api/v1/payments", PaymentRoutes);
+app.use("/api/v1/stats", StatsRoutes);
+app.use("/api/v1", ReviewRoutes);
 
 app.get("/", async (_: Request, res: Response) => {
 	res.status(200).json({

@@ -3,7 +3,11 @@ import type { Prisma } from "../../../../generated/prisma/client";
 import config from "../../config";
 import { prisma } from "../../lib/prisma";
 import AppError from "../../utils/appError";
-import { listUsersQuerySchema, type TUpdateUserPayload } from "./admin.schema";
+import {
+	listPaymentsQuerySchema,
+	listUsersQuerySchema,
+	type TUpdateUserPayload,
+} from "./admin.schema";
 
 const DEFAULT_PAGE_LIMIT = 10;
 const DEFAULT_PROTECTED_ADMIN_EMAIL = "admin@skillshop.dev";
@@ -183,7 +187,64 @@ const updateUser = async (
 	return { ...updated, isSelf, isProtected };
 };
 
+/** Payment / enrollment columns shown in the admin payments table. */
+const adminPaymentSelect = {
+	id: true,
+	amount: true,
+	status: true,
+	transactionId: true,
+	valId: true,
+	paidAt: true,
+	createdAt: true,
+	student: { select: { id: true, name: true, email: true } },
+	course: { select: { id: true, title: true } },
+} satisfies Prisma.EnrollmentSelect;
+
+/** GET /admin/payments — every payment attempt (enrollment) on the platform. */
+const listPayments = async (rawQuery: unknown) => {
+	const parsed = listPaymentsQuerySchema.safeParse(rawQuery);
+
+	if (!parsed.success) {
+		throw new AppError(
+			status.BAD_REQUEST,
+			parsed.error.issues
+				.map((issue) => {
+					const field = issue.path.length > 0 ? issue.path.join(".") : "query";
+					return `${field}: ${issue.message}`;
+				})
+				.join("; "),
+		);
+	}
+
+	const { status: paymentStatus, page, limit } = parsed.data;
+	const where: Prisma.EnrollmentWhereInput = paymentStatus
+		? { status: paymentStatus }
+		: {};
+
+	const [payments, total] = await Promise.all([
+		prisma.enrollment.findMany({
+			where,
+			select: adminPaymentSelect,
+			orderBy: { createdAt: "desc" },
+			skip: (page - 1) * limit,
+			take: limit,
+		}),
+		prisma.enrollment.count({ where }),
+	]);
+
+	return {
+		data: payments,
+		meta: {
+			page,
+			limit,
+			dataCount: total,
+			totalPages: Math.ceil(total / limit) || 1,
+		},
+	};
+};
+
 export const AdminService = {
 	listUsers,
 	updateUser,
+	listPayments,
 };
