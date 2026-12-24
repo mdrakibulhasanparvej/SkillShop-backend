@@ -1,0 +1,18 @@
+enum Providers {
+  GOOGLE
+  CREDENTIALS
+}
+
+enum Role {
+  ADMIN
+  STUDENT
+  INSTRUCTOR
+}
+
+enum EnrollmentStatus {
+  PENDING
+  PAID
+  APPROVED
+  COMPLETED
+  CANCELLED
+}

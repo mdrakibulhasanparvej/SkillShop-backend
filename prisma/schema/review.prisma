@@ -1,0 +1,18 @@
+model Review {
+  id        String @id @default(uuid())
+  studentId String @map("student_id")
+  courseId  String @map("course_id")
+  rating    Int
+  comment   String
+
+  student User   @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // A student can review a course only once.
+  @@unique([studentId, courseId])
+  @@index([courseId])
+  @@map("reviews")
+}

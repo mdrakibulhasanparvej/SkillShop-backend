@@ -1,0 +1,29 @@
+model Enrollment {
+  id        String           @id @default(uuid())
+  studentId String           @map("student_id")
+  courseId  String           @map("course_id")
+  amount    Decimal          @db.Decimal(10, 2)
+  status    EnrollmentStatus @default(PENDING)
+
+  // Stripe Checkout Session id — one unique transaction per enrollment attempt
+  transactionId String? @unique @map("transaction_id")
+
+  // Stripe PaymentIntent id, stored after the payment has been verified
+  valId String? @map("val_id")
+
+  paidAt DateTime? @map("paid_at")
+
+  student User   @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // One active (non-cancelled) enrollment per student and course.
+  // Cancelled rows stay as history so a student can enroll again later.
+  @@unique([studentId, courseId], where: { status: { not: "CANCELLED" } })
+  @@index([studentId])
+  @@index([courseId])
+  @@index([status, createdAt])
+  @@map("enrollments")
+}
