@@ -1997,18 +1997,685 @@ router3.patch(
 router3.delete("/:id", auth_default(Role.INSTRUCTOR), CourseController.deleteCourse);
 var CourseRoutes = router3;
 
-// src/app/modules/user/user.route.ts
+// src/app/modules/enrollment/enrollment.route.ts
 import { Router as Router4 } from "express";
 
-// src/app/modules/user/user.service.ts
+// src/app/modules/enrollment/enrollment.controller.ts
+import status12 from "http-status";
+
+// src/app/modules/enrollment/enrollment.service.ts
+import status11 from "http-status";
+
+// src/app/lib/stripe.ts
 import status10 from "http-status";
+import Stripe from "stripe";
+var STRIPE_CURRENCY = "usd";
+var CHECKOUT_SESSION_TTL_SECONDS = 31 * 60;
+var stripeClient = null;
+var getStripe = () => {
+  if (!config_default.stripe_secret_key) {
+    throw new appError_default(
+      status10.INTERNAL_SERVER_ERROR,
+      "Stripe is not configured on this server"
+    );
+  }
+  if (!stripeClient) {
+    stripeClient = new Stripe(config_default.stripe_secret_key);
+  }
+  return stripeClient;
+};
+var createStripeCheckoutSession = async (params) => {
+  const stripe = getStripe();
+  return await stripe.checkout.sessions.create({
+    mode: "payment",
+    customer_email: params.customerEmail,
+    client_reference_id: params.enrollmentId,
+    line_items: [
+      {
+        quantity: 1,
+        price_data: {
+          currency: STRIPE_CURRENCY,
+          unit_amount: Math.round(params.amount * 100),
+          product_data: { name: params.courseTitle }
+        }
+      }
+    ],
+    metadata: {
+      enrollmentId: params.enrollmentId,
+      studentId: params.studentId,
+      courseId: params.courseId
+    },
+    success_url: params.successUrl,
+    cancel_url: params.cancelUrl,
+    expires_at: Math.floor(Date.now() / 1e3) + CHECKOUT_SESSION_TTL_SECONDS
+  });
+};
+var retrieveStripeCheckoutSession = async (sessionId) => {
+  const stripe = getStripe();
+  return await stripe.checkout.sessions.retrieve(sessionId);
+};
+var verifyStripeWebhook = (rawBody, signature) => {
+  if (!config_default.stripe_webhook_secret) {
+    throw new appError_default(
+      status10.INTERNAL_SERVER_ERROR,
+      "Stripe webhook secret is not configured on this server"
+    );
+  }
+  if (!signature) {
+    throw new appError_default(status10.BAD_REQUEST, "Missing Stripe signature");
+  }
+  try {
+    return getStripe().webhooks.constructEvent(
+      rawBody,
+      signature,
+      config_default.stripe_webhook_secret
+    );
+  } catch {
+    throw new appError_default(status10.BAD_REQUEST, "Invalid Stripe webhook signature");
+  }
+};
+
+// src/app/modules/enrollment/enrollment.service.ts
+var PENDING_EXPIRY_MS = 30 * 60 * 1e3;
+var enrollmentBaseSelect = {
+  id: true,
+  studentId: true,
+  courseId: true,
+  amount: true,
+  status: true,
+  transactionId: true,
+  valId: true,
+  paidAt: true,
+  createdAt: true,
+  updatedAt: true
+};
+var myEnrollmentSelect = {
+  ...enrollmentBaseSelect,
+  course: {
+    select: {
+      id: true,
+      title: true,
+      imageUrl: true,
+      category: true,
+      startDate: true,
+      instructor: { select: { id: true, name: true } }
+    }
+  }
+};
+var instructorEnrollmentSelect = {
+  ...enrollmentBaseSelect,
+  student: {
+    select: { id: true, name: true, email: true, avatarUrl: true }
+  },
+  course: {
+    select: { id: true, title: true, instructorId: true }
+  }
+};
+var reserveSeat = async (tx, courseId) => {
+  const reserved = await tx.course.updateMany({
+    where: {
+      id: courseId,
+      seatsTaken: { lt: tx.course.fields.capacity }
+    },
+    data: { seatsTaken: { increment: 1 } }
+  });
+  if (reserved.count === 0) {
+    throw new appError_default(status11.CONFLICT, "No seats left for this course");
+  }
+};
+var releaseSeat = async (tx, courseId) => {
+  await tx.course.updateMany({
+    where: { id: courseId, seatsTaken: { gt: 0 } },
+    data: { seatsTaken: { decrement: 1 } }
+  });
+};
+var expirePendingEnrollments = async () => {
+  const cutoff = new Date(Date.now() - PENDING_EXPIRY_MS);
+  const stale = await prisma.enrollment.findMany({
+    where: { status: "PENDING", createdAt: { lte: cutoff } },
+    select: { id: true, courseId: true },
+    take: 100
+  });
+  for (const enrollment of stale) {
+    await prisma.$transaction(async (tx) => {
+      const cancelled = await tx.enrollment.updateMany({
+        where: { id: enrollment.id, status: "PENDING" },
+        data: { status: "CANCELLED" }
+      });
+      if (cancelled.count === 1) {
+        await releaseSeat(tx, enrollment.courseId);
+      }
+    });
+  }
+};
+var cancelPendingEnrollment = async (enrollmentId, studentId) => {
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { id: enrollmentId },
+    select: { id: true, courseId: true, studentId: true, status: true }
+  });
+  if (!enrollment || studentId && enrollment.studentId !== studentId) {
+    throw new appError_default(status11.NOT_FOUND, "Enrollment not found");
+  }
+  if (enrollment.status === "CANCELLED") {
+    return { id: enrollment.id, status: enrollment.status };
+  }
+  if (enrollment.status !== "PENDING") {
+    throw new appError_default(
+      status11.BAD_REQUEST,
+      "Only pending enrollments can be cancelled here"
+    );
+  }
+  await prisma.$transaction(async (tx) => {
+    const cancelled = await tx.enrollment.updateMany({
+      where: { id: enrollment.id, status: "PENDING" },
+      data: { status: "CANCELLED" }
+    });
+    if (cancelled.count === 1) {
+      await releaseSeat(tx, enrollment.courseId);
+    }
+  });
+  return { id: enrollment.id, status: "CANCELLED" };
+};
+var createEnrollment = async (student, payload) => {
+  await expirePendingEnrollments();
+  const course = await prisma.course.findUnique({
+    where: { id: payload.courseId },
+    select: { id: true, title: true, price: true }
+  });
+  if (!course) {
+    throw new appError_default(status11.NOT_FOUND, "Course not found");
+  }
+  const existing = await prisma.enrollment.findFirst({
+    where: {
+      studentId: student.id,
+      courseId: course.id,
+      status: { not: "CANCELLED" }
+    },
+    select: { id: true }
+  });
+  if (existing) {
+    throw new appError_default(
+      status11.CONFLICT,
+      "You already have an active enrollment for this course"
+    );
+  }
+  let enrollmentId;
+  try {
+    const created = await prisma.$transaction(async (tx) => {
+      await reserveSeat(tx, course.id);
+      return tx.enrollment.create({
+        data: {
+          studentId: student.id,
+          courseId: course.id,
+          amount: course.price,
+          status: "PENDING"
+        },
+        select: { id: true }
+      });
+    });
+    enrollmentId = created.id;
+  } catch (error) {
+    if (error instanceof prismaNamespace_exports.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw new appError_default(
+        status11.CONFLICT,
+        "You already have an active enrollment for this course"
+      );
+    }
+    throw error;
+  }
+  try {
+    const session = await createStripeCheckoutSession({
+      enrollmentId,
+      studentId: student.id,
+      courseId: course.id,
+      customerEmail: student.email,
+      courseTitle: course.title,
+      amount: Number(course.price),
+      successUrl: `${config_default.frontend_url}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancelUrl: `${config_default.frontend_url}/payment/cancel?enrollment_id=${enrollmentId}`
+    });
+    if (!session.url) {
+      throw new appError_default(
+        status11.BAD_GATEWAY,
+        "Stripe did not return a checkout URL"
+      );
+    }
+    const enrollment = await prisma.enrollment.update({
+      where: { id: enrollmentId },
+      data: { transactionId: session.id },
+      select: myEnrollmentSelect
+    });
+    return { enrollment, paymentUrl: session.url };
+  } catch (error) {
+    await cancelPendingEnrollment(enrollmentId).catch(() => {
+    });
+    if (error instanceof appError_default) {
+      throw error;
+    }
+    console.log("Stripe checkout session could not be created", error);
+    throw new appError_default(
+      status11.BAD_GATEWAY,
+      "Could not start the payment. Please try again."
+    );
+  }
+};
+var getMyEnrollments = async (studentId) => {
+  await expirePendingEnrollments();
+  return await prisma.enrollment.findMany({
+    where: { studentId },
+    select: myEnrollmentSelect,
+    orderBy: { createdAt: "desc" }
+  });
+};
+var getInstructorEnrollments = async (instructorId) => {
+  await expirePendingEnrollments();
+  return await prisma.enrollment.findMany({
+    where: { course: { instructorId } },
+    select: instructorEnrollmentSelect,
+    orderBy: { createdAt: "desc" }
+  });
+};
+var ALLOWED_TRANSITIONS = {
+  PAID: ["APPROVED"],
+  APPROVED: ["COMPLETED"],
+  PENDING: ["CANCELLED"]
+};
+var updateEnrollmentStatus = async (instructorId, enrollmentId, payload) => {
+  await expirePendingEnrollments();
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { id: enrollmentId },
+    select: {
+      id: true,
+      courseId: true,
+      status: true,
+      course: { select: { instructorId: true } }
+    }
+  });
+  if (!enrollment) {
+    throw new appError_default(status11.NOT_FOUND, "Enrollment not found");
+  }
+  if (enrollment.course.instructorId !== instructorId) {
+    throw new appError_default(
+      status11.FORBIDDEN,
+      "You can only manage enrollments for your own courses"
+    );
+  }
+  const current = enrollment.status;
+  const next = payload.status;
+  const canCancel = next === "CANCELLED" && ["PENDING", "PAID", "APPROVED"].includes(current);
+  const canMoveForward = ALLOWED_TRANSITIONS[current]?.includes(next) ?? false;
+  if (!canCancel && !canMoveForward) {
+    throw new appError_default(
+      status11.BAD_REQUEST,
+      `Cannot change enrollment status from ${current} to ${next}`
+    );
+  }
+  if (next === "CANCELLED") {
+    await prisma.$transaction(async (tx) => {
+      const changed = await tx.enrollment.updateMany({
+        where: { id: enrollment.id, status: current },
+        data: { status: "CANCELLED" }
+      });
+      if (changed.count === 1) {
+        await releaseSeat(tx, enrollment.courseId);
+      } else {
+        throw new appError_default(
+          status11.CONFLICT,
+          "Enrollment status changed, please refresh"
+        );
+      }
+    });
+  } else {
+    const changed = await prisma.enrollment.updateMany({
+      where: { id: enrollment.id, status: current },
+      data: { status: next }
+    });
+    if (changed.count === 0) {
+      throw new appError_default(
+        status11.CONFLICT,
+        "Enrollment status changed, please refresh"
+      );
+    }
+  }
+  return await prisma.enrollment.findUniqueOrThrow({
+    where: { id: enrollment.id },
+    select: instructorEnrollmentSelect
+  });
+};
+var EnrollmentService = {
+  createEnrollment,
+  getMyEnrollments,
+  getInstructorEnrollments,
+  updateEnrollmentStatus
+};
+
+// src/app/modules/enrollment/enrollment.controller.ts
+var createEnrollment2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await EnrollmentService.createEnrollment(user, req.body);
+  sendResponse_default(res, {
+    status: status12.CREATED,
+    message: "Enrollment created. Continue to payment.",
+    data: result
+  });
+});
+var getMyEnrollments2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await EnrollmentService.getMyEnrollments(user.id);
+  sendResponse_default(res, {
+    message: "Enrollments fetched successfully",
+    data: result
+  });
+});
+var getInstructorEnrollments2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await EnrollmentService.getInstructorEnrollments(user.id);
+  sendResponse_default(res, {
+    message: "Instructor enrollments fetched successfully",
+    data: result
+  });
+});
+var updateEnrollmentStatus2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const result = await EnrollmentService.updateEnrollmentStatus(
+    user.id,
+    req.params.id,
+    req.body
+  );
+  sendResponse_default(res, {
+    message: `Enrollment marked as ${result.status.toLowerCase()}`,
+    data: result
+  });
+});
+var EnrollmentController = {
+  createEnrollment: createEnrollment2,
+  getMyEnrollments: getMyEnrollments2,
+  getInstructorEnrollments: getInstructorEnrollments2,
+  updateEnrollmentStatus: updateEnrollmentStatus2
+};
+
+// src/app/modules/enrollment/enrollment.schema.ts
+import z5 from "zod";
+var createEnrollmentSchema = z5.object(
+  {
+    courseId: z5.uuid("Invalid course id")
+  },
+  "Please provide a valid object"
+);
+var updateEnrollmentStatusSchema = z5.object(
+  {
+    status: z5.enum(["APPROVED", "COMPLETED", "CANCELLED"], {
+      error: "Status must be APPROVED, COMPLETED or CANCELLED"
+    })
+  },
+  "Please provide a valid object"
+);
+
+// src/app/modules/enrollment/enrollment.route.ts
+var router4 = Router4();
+router4.post(
+  "/",
+  auth_default(Role.STUDENT),
+  validateRequest_default(createEnrollmentSchema),
+  EnrollmentController.createEnrollment
+);
+router4.get("/mine", auth_default(Role.STUDENT), EnrollmentController.getMyEnrollments);
+router4.get(
+  "/instructor",
+  auth_default(Role.INSTRUCTOR),
+  EnrollmentController.getInstructorEnrollments
+);
+router4.patch(
+  "/:id/status",
+  auth_default(Role.INSTRUCTOR),
+  validateRequest_default(updateEnrollmentStatusSchema),
+  EnrollmentController.updateEnrollmentStatus
+);
+var EnrollmentRoutes = router4;
+
+// src/app/modules/payment/payment.route.ts
+import { Router as Router5 } from "express";
+
+// src/app/modules/payment/payment.controller.ts
+import status14 from "http-status";
+
+// src/app/modules/payment/payment.service.ts
+import status13 from "http-status";
+var enrollmentPaymentSelect = {
+  id: true,
+  studentId: true,
+  courseId: true,
+  amount: true,
+  status: true,
+  transactionId: true,
+  valId: true,
+  paidAt: true,
+  createdAt: true,
+  updatedAt: true,
+  course: {
+    select: {
+      id: true,
+      title: true,
+      imageUrl: true,
+      category: true,
+      startDate: true
+    }
+  }
+};
+var validateSessionPayment = (session, expectedAmount) => {
+  const expectedCents = Math.round(expectedAmount * 100);
+  if (session.amount_total !== expectedCents) {
+    throw new appError_default(
+      status13.BAD_REQUEST,
+      "Payment amount does not match the enrollment amount"
+    );
+  }
+  if (session.currency !== STRIPE_CURRENCY) {
+    throw new appError_default(
+      status13.BAD_REQUEST,
+      "Payment currency does not match the enrollment currency"
+    );
+  }
+};
+var markEnrollmentPaid = async (enrollmentId, session) => {
+  const paymentIntentId = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id ?? null;
+  const updated = await prisma.enrollment.updateMany({
+    where: {
+      id: enrollmentId,
+      status: "PENDING",
+      transactionId: session.id
+    },
+    data: {
+      status: "PAID",
+      paidAt: /* @__PURE__ */ new Date(),
+      valId: paymentIntentId
+    }
+  });
+  return updated.count === 1;
+};
+var handleCheckoutCompleted = async (session) => {
+  if (session.payment_status !== "paid") {
+    return;
+  }
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { transactionId: session.id },
+    select: { id: true, amount: true, status: true }
+  });
+  if (!enrollment) {
+    console.log(`No enrollment matches Stripe session ${session.id}`);
+    return;
+  }
+  validateSessionPayment(session, Number(enrollment.amount));
+  if (enrollment.status !== "PENDING") {
+    return;
+  }
+  await markEnrollmentPaid(enrollment.id, session);
+};
+var handleCheckoutExpired = async (session) => {
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { transactionId: session.id },
+    select: { id: true, status: true }
+  });
+  if (!enrollment || enrollment.status !== "PENDING") {
+    return;
+  }
+  await cancelPendingEnrollment(enrollment.id);
+};
+var handleWebhook = async (rawBody, signature) => {
+  const event = verifyStripeWebhook(rawBody, signature);
+  switch (event.type) {
+    case "checkout.session.completed": {
+      try {
+        await handleCheckoutCompleted(
+          event.data.object
+        );
+      } catch (error) {
+        console.log("checkout.session.completed handling failed", error);
+      }
+      break;
+    }
+    case "checkout.session.expired": {
+      try {
+        await handleCheckoutExpired(
+          event.data.object
+        );
+      } catch (error) {
+        console.log("checkout.session.expired handling failed", error);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return { received: true };
+};
+var verifyPayment = async (student, payload) => {
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { transactionId: payload.sessionId },
+    select: { id: true, studentId: true, amount: true, status: true }
+  });
+  if (!enrollment) {
+    throw new appError_default(
+      status13.NOT_FOUND,
+      "No enrollment found for this payment session"
+    );
+  }
+  if (enrollment.studentId !== student.id) {
+    throw new appError_default(
+      status13.FORBIDDEN,
+      "This payment session belongs to another account"
+    );
+  }
+  if (enrollment.status === "PENDING") {
+    const session = await retrieveStripeCheckoutSession(
+      payload.sessionId
+    ).catch(() => {
+      throw new appError_default(status13.BAD_REQUEST, "Invalid checkout session id");
+    });
+    if (session.payment_status === "paid") {
+      validateSessionPayment(session, Number(enrollment.amount));
+      await markEnrollmentPaid(enrollment.id, session);
+    }
+  }
+  return await prisma.enrollment.findUniqueOrThrow({
+    where: { id: enrollment.id },
+    select: enrollmentPaymentSelect
+  });
+};
+var cancelPayment = async (student, payload) => {
+  await expirePendingEnrollments();
+  return await cancelPendingEnrollment(payload.enrollmentId, student.id);
+};
+var PaymentService = {
+  handleWebhook,
+  verifyPayment,
+  cancelPayment
+};
+
+// src/app/modules/payment/payment.controller.ts
+var handleWebhook2 = catchAsync(async (req, res) => {
+  const rawBody = req.body;
+  if (!Buffer.isBuffer(rawBody)) {
+    throw new appError_default(
+      status14.BAD_REQUEST,
+      "Stripe webhook requires a raw request body"
+    );
+  }
+  const signature = req.headers["stripe-signature"];
+  await PaymentService.handleWebhook(
+    rawBody,
+    typeof signature === "string" ? signature : void 0
+  );
+  res.status(status14.OK).json({ received: true });
+});
+var verifyPayment2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const payload = req.body;
+  const result = await PaymentService.verifyPayment(user, payload);
+  sendResponse_default(res, {
+    message: "Payment verified successfully",
+    data: result
+  });
+});
+var cancelPayment2 = catchAsync(async (req, res) => {
+  const user = req.user;
+  const payload = req.body;
+  const result = await PaymentService.cancelPayment(user, payload);
+  sendResponse_default(res, {
+    message: "Enrollment cancelled and seat released",
+    data: result
+  });
+});
+var PaymentController = {
+  handleWebhook: handleWebhook2,
+  verifyPayment: verifyPayment2,
+  cancelPayment: cancelPayment2
+};
+
+// src/app/modules/payment/payment.schema.ts
+import z6 from "zod";
+var verifyPaymentSchema = z6.object(
+  {
+    sessionId: z6.string("sessionId is required").min(1, "sessionId is required")
+  },
+  "Please provide a valid object"
+);
+var cancelPaymentSchema = z6.object(
+  {
+    enrollmentId: z6.uuid("Invalid enrollment id")
+  },
+  "Please provide a valid object"
+);
+
+// src/app/modules/payment/payment.route.ts
+var router5 = Router5();
+router5.post("/webhook", PaymentController.handleWebhook);
+router5.post(
+  "/verify",
+  auth_default(Role.STUDENT),
+  validateRequest_default(verifyPaymentSchema),
+  PaymentController.verifyPayment
+);
+router5.post(
+  "/cancel",
+  auth_default(Role.STUDENT),
+  validateRequest_default(cancelPaymentSchema),
+  PaymentController.cancelPayment
+);
+var PaymentRoutes = router5;
+
+// src/app/modules/user/user.route.ts
+import { Router as Router6 } from "express";
+
+// src/app/modules/user/user.service.ts
+import status15 from "http-status";
 var getMyProfile = async (userId) => {
   const userProfile = await prisma.user.findUnique({
     where: { id: userId },
     omit: { passwordHash: true }
   });
   if (!userProfile) {
-    throw new appError_default(status10.NOT_FOUND, "User profile not found");
+    throw new appError_default(status15.NOT_FOUND, "User profile not found");
   }
   return userProfile;
 };
@@ -2019,7 +2686,7 @@ var updateProfile = async (user, payload) => {
       where: { email }
     });
     if (isEmailTaken) {
-      throw new appError_default(status10.CONFLICT, "This email is already in use");
+      throw new appError_default(status15.CONFLICT, "This email is already in use");
     }
   }
   const updatedUser = await prisma.user.update({
@@ -2038,11 +2705,11 @@ var changePassword = async (user, payload) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status10.NOT_FOUND, "User not found");
+    throw new appError_default(status15.NOT_FOUND, "User not found");
   }
   if (!existingUser.passwordHash) {
     throw new appError_default(
-      status10.BAD_REQUEST,
+      status15.BAD_REQUEST,
       "No password is set for this account"
     );
   }
@@ -2051,7 +2718,7 @@ var changePassword = async (user, payload) => {
     existingUser.passwordHash
   );
   if (!isCurrentPasswordValid) {
-    throw new appError_default(status10.UNAUTHORIZED, "Current password is incorrect");
+    throw new appError_default(status15.UNAUTHORIZED, "Current password is incorrect");
   }
   const hashedPassword = await hashPassword(new_password);
   await prisma.user.update({
@@ -2065,13 +2732,13 @@ var updateAvatar = async (user, avatar) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status10.NOT_FOUND, "User not found");
+    throw new appError_default(status15.NOT_FOUND, "User not found");
   }
   const avatarDetails = await uploadImage_default(avatar.buffer, {
     folder: "profile/avatar"
   });
   if (!avatarDetails) {
-    throw new appError_default(status10.BAD_REQUEST, "Avatar file is required");
+    throw new appError_default(status15.BAD_REQUEST, "Avatar file is required");
   }
   await prisma.user.update({
     where: { id: user.id },
@@ -2135,36 +2802,36 @@ var UserController = {
 };
 
 // src/app/modules/user/user.schema.ts
-import z5 from "zod";
-var passwordField2 = z5.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
-var updateProfileSchema = z5.object({
-  name: z5.string("Name must be string").min(1, "Name can't be empty").optional(),
-  email: z5.email("Invalid email format").optional()
+import z7 from "zod";
+var passwordField2 = z7.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
+var updateProfileSchema = z7.object({
+  name: z7.string("Name must be string").min(1, "Name can't be empty").optional(),
+  email: z7.email("Invalid email format").optional()
 });
-var changePasswordSchema = z5.object({
-  current_password: z5.string("Current password is required"),
+var changePasswordSchema = z7.object({
+  current_password: z7.string("Current password is required"),
   new_password: passwordField2
 });
-var updateAvatarSchema = z5.object({
+var updateAvatarSchema = z7.object({
   avatar: multerFileSchema
 });
 
 // src/app/modules/user/user.route.ts
-var router4 = Router4();
-router4.get("/me", auth_default(), UserController.getMyProfile);
-router4.patch(
+var router6 = Router6();
+router6.get("/me", auth_default(), UserController.getMyProfile);
+router6.patch(
   "/me",
   auth_default(),
   validateRequest_default(updateProfileSchema),
   UserController.updateProfile
 );
-router4.patch(
+router6.patch(
   "/me/password",
   auth_default(),
   validateRequest_default(changePasswordSchema),
   UserController.changePassword
 );
-router4.patch(
+router6.patch(
   "/me/avatar",
   auth_default(),
   multer_default.single("avatar"),
@@ -2172,7 +2839,7 @@ router4.patch(
   validateRequest_default(updateAvatarSchema),
   UserController.updateAvatar
 );
-var UserRoutes = router4;
+var UserRoutes = router6;
 
 // src/app.ts
 var app = express();
@@ -2190,6 +2857,8 @@ app.use("/api/v1/auth", AuthRoutes);
 app.use("/api/v1/users", UserRoutes);
 app.use("/api/v1/admin", AdminRoutes);
 app.use("/api/v1/courses", CourseRoutes);
+app.use("/api/v1/enrollments", EnrollmentRoutes);
+app.use("/api/v1/payments", PaymentRoutes);
 app.get("/", async (_, res) => {
   res.status(200).json({
     success: true,

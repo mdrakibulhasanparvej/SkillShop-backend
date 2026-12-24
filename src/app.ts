@@ -11,6 +11,8 @@ import { notFound } from "./app/middlewares/notFound";
 import { AdminRoutes } from "./app/modules/admin/admin.route";
 import { AuthRoutes } from "./app/modules/auth/auth.route";
 import { CourseRoutes } from "./app/modules/course/course.route";
+import { EnrollmentRoutes } from "./app/modules/enrollment/enrollment.route";
+import { PaymentRoutes } from "./app/modules/payment/payment.route";
 import { UserRoutes } from "./app/modules/user/user.route";
 
 const app: Application = express();
@@ -35,6 +37,8 @@ app.use("/api/v1/auth", AuthRoutes);
 app.use("/api/v1/users", UserRoutes);
 app.use("/api/v1/admin", AdminRoutes);
 app.use("/api/v1/courses", CourseRoutes);
+app.use("/api/v1/enrollments", EnrollmentRoutes);
+app.use("/api/v1/payments", PaymentRoutes);
 
 app.get("/", async (_: Request, res: Response) => {
 	res.status(200).json({
