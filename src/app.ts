@@ -8,6 +8,7 @@ import express, {
 import config from "./app/config";
 import errorHandler from "./app/middlewares/globalErrorHandler";
 import { notFound } from "./app/middlewares/notFound";
+import { AdminRoutes } from "./app/modules/admin/admin.route";
 import { AuthRoutes } from "./app/modules/auth/auth.route";
 import { UserRoutes } from "./app/modules/user/user.route";
 
@@ -31,6 +32,7 @@ app.use(cookieParser());
 
 app.use("/api/v1/auth", AuthRoutes);
 app.use("/api/v1/users", UserRoutes);
+app.use("/api/v1/admin", AdminRoutes);
 
 app.get("/", async (_: Request, res: Response) => {
 	res.status(200).json({

@@ -64,6 +64,13 @@ import * as path2 from "path";
 import { fileURLToPath } from "url";
 import "@prisma/client/runtime/client";
 
+// generated/prisma/enums.ts
+var Role = {
+  ADMIN: "ADMIN",
+  STUDENT: "STUDENT",
+  INSTRUCTOR: "INSTRUCTOR"
+};
+
 // generated/prisma/internal/class.ts
 import * as runtime from "@prisma/client/runtime/client";
 var config = {
@@ -341,7 +348,7 @@ var notFound = (req, res) => {
   });
 };
 
-// src/app/modules/auth/auth.route.ts
+// src/app/modules/admin/admin.route.ts
 import { Router } from "express";
 
 // src/app/middlewares/auth.ts
@@ -455,9 +462,6 @@ var validateRequest = (schema) => {
 };
 var validateRequest_default = validateRequest;
 
-// src/app/modules/auth/auth.controller.ts
-import status6 from "http-status";
-
 // src/app/utils/sendResponse.ts
 import status3 from "http-status";
 var sendResponse = (res, payload) => {
@@ -474,11 +478,202 @@ var sendResponse = (res, payload) => {
 };
 var sendResponse_default = sendResponse;
 
+// src/app/modules/admin/admin.service.ts
+import status4 from "http-status";
+
+// src/app/modules/admin/admin.schema.ts
+import z from "zod";
+var ROLE_VALUES = ["ADMIN", "STUDENT", "INSTRUCTOR"];
+var listUsersQuerySchema = z.object({
+  search: z.string().trim().optional(),
+  role: z.enum(ROLE_VALUES).optional(),
+  isBlocked: z.enum(["true", "false"]).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  limit: z.coerce.number().int().min(1).max(50).optional()
+});
+var updateUserSchema = z.object(
+  {
+    role: z.enum(ROLE_VALUES).optional(),
+    isBlocked: z.boolean().optional()
+  },
+  "Please provide a valid object"
+).refine(
+  (payload) => payload.role !== void 0 || payload.isBlocked !== void 0,
+  {
+    message: "Provide role or isBlocked to update"
+  }
+);
+
+// src/app/modules/admin/admin.service.ts
+var DEFAULT_PAGE_LIMIT = 10;
+var DEFAULT_PROTECTED_ADMIN_EMAIL = "admin@skillshop.dev";
+var PROTECTED_ADMIN_EMAILS = [
+  config_default.admin_email,
+  DEFAULT_PROTECTED_ADMIN_EMAIL
+].filter(
+  (value) => typeof value === "string" && value.length > 0
+).map((value) => value.toLowerCase());
+var isProtectedAdmin = (email) => PROTECTED_ADMIN_EMAILS.includes(email.toLowerCase());
+var adminUserSelect = {
+  id: true,
+  name: true,
+  email: true,
+  avatarUrl: true,
+  role: true,
+  provider: true,
+  isBlocked: true,
+  isVerified: true,
+  lastLoginAt: true,
+  createdAt: true
+};
+var listUsers = async (actor, rawQuery) => {
+  const parsed = listUsersQuerySchema.safeParse(rawQuery);
+  if (!parsed.success) {
+    throw new appError_default(
+      status4.BAD_REQUEST,
+      parsed.error.issues.map((issue) => {
+        const field = issue.path.length > 0 ? issue.path.join(".") : "query";
+        return `${field}: ${issue.message}`;
+      }).join("; ")
+    );
+  }
+  const {
+    search,
+    role,
+    isBlocked,
+    page = 1,
+    limit = DEFAULT_PAGE_LIMIT
+  } = parsed.data;
+  const filters = [];
+  if (search) {
+    filters.push({
+      OR: [
+        { name: { contains: search, mode: "insensitive" } },
+        { email: { contains: search, mode: "insensitive" } }
+      ]
+    });
+  }
+  if (role) {
+    filters.push({ role });
+  }
+  if (isBlocked !== void 0) {
+    filters.push({ isBlocked: isBlocked === "true" });
+  }
+  const where = filters.length > 0 ? { AND: filters } : {};
+  const [users, total] = await Promise.all([
+    prisma.user.findMany({
+      where,
+      select: adminUserSelect,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * limit,
+      take: limit
+    }),
+    prisma.user.count({ where })
+  ]);
+  return {
+    data: users.map((user) => ({
+      ...user,
+      isSelf: user.id === actor.id,
+      isProtected: isProtectedAdmin(user.email)
+    })),
+    meta: {
+      page,
+      limit,
+      dataCount: total,
+      totalPages: Math.ceil(total / limit) || 1
+    }
+  };
+};
+var updateUser = async (actor, userId, payload) => {
+  const target = await prisma.user.findUnique({
+    where: { id: userId },
+    select: adminUserSelect
+  });
+  if (!target) {
+    throw new appError_default(status4.NOT_FOUND, "User not found");
+  }
+  const isSelf = target.id === actor.id;
+  const isProtected = isProtectedAdmin(target.email);
+  if (payload.isBlocked === true && (isSelf || isProtected)) {
+    throw new appError_default(
+      status4.FORBIDDEN,
+      isProtected ? "The seeded admin account cannot be blocked" : "You cannot block your own account"
+    );
+  }
+  if (payload.role !== void 0 && payload.role !== "ADMIN" && (isSelf || isProtected)) {
+    throw new appError_default(
+      status4.FORBIDDEN,
+      isProtected ? "The seeded admin account cannot be demoted" : "You cannot demote your own admin account"
+    );
+  }
+  const data = {};
+  if (payload.role !== void 0 && payload.role !== target.role) {
+    data.role = payload.role;
+  }
+  if (payload.isBlocked !== void 0 && payload.isBlocked !== target.isBlocked) {
+    data.isBlocked = payload.isBlocked;
+  }
+  if (Object.keys(data).length === 0) {
+    return { ...target, isSelf, isProtected };
+  }
+  const updated = await prisma.user.update({
+    where: { id: target.id },
+    data,
+    select: adminUserSelect
+  });
+  return { ...updated, isSelf, isProtected };
+};
+var AdminService = {
+  listUsers,
+  updateUser
+};
+
+// src/app/modules/admin/admin.controller.ts
+var listUsers2 = catchAsync(async (req, res) => {
+  const actor = req.user;
+  const result = await AdminService.listUsers(actor, req.query);
+  sendResponse_default(res, {
+    message: "Users fetched successfully",
+    data: result.data,
+    meta: result.meta
+  });
+});
+var updateUser2 = catchAsync(async (req, res) => {
+  const actor = req.user;
+  const userId = req.params.id;
+  const result = await AdminService.updateUser(actor, userId, req.body);
+  sendResponse_default(res, {
+    message: "User updated successfully",
+    data: result
+  });
+});
+var AdminController = {
+  listUsers: listUsers2,
+  updateUser: updateUser2
+};
+
+// src/app/modules/admin/admin.route.ts
+var router = Router();
+router.use(auth_default(Role.ADMIN));
+router.get("/users", AdminController.listUsers);
+router.patch(
+  "/users/:id",
+  validateRequest_default(updateUserSchema),
+  AdminController.updateUser
+);
+var AdminRoutes = router;
+
+// src/app/modules/auth/auth.route.ts
+import { Router as Router2 } from "express";
+
+// src/app/modules/auth/auth.controller.ts
+import status7 from "http-status";
+
 // src/app/modules/auth/auth.service.ts
 import crypto from "crypto";
 import path4 from "path";
 import ejs from "ejs";
-import status5 from "http-status";
+import status6 from "http-status";
 
 // src/app/lib/googleAuth.ts
 import { OAuth2Client } from "google-auth-library";
@@ -551,14 +746,14 @@ var comparePassword = async (password, hashedPassword) => {
 };
 
 // src/app/utils/verifyOtp.ts
-import status4 from "http-status";
+import status5 from "http-status";
 var verifyOtp = async (payload) => {
   const redisOtp = await redis_default.get(payload.otpKey);
   if (!redisOtp) {
-    throw new appError_default(status4.NOT_FOUND, "OTP expired, please try again");
+    throw new appError_default(status5.NOT_FOUND, "OTP expired, please try again");
   }
   if (payload.otp !== Number(redisOtp)) {
-    throw new appError_default(status4.BAD_REQUEST, "Invalid OTP");
+    throw new appError_default(status5.BAD_REQUEST, "Invalid OTP");
   }
   await redis_default.del(payload.otpKey);
   return true;
@@ -672,7 +867,7 @@ var sendOtpMail = async (name, email, otpValue) => {
     console.log("OTP email could not be sent", error);
     if (config_default.environment !== "development") {
       throw new appError_default(
-        status5.BAD_GATEWAY,
+        status6.BAD_GATEWAY,
         "Verification email could not be sent. please try again later"
       );
     }
@@ -685,7 +880,7 @@ var registerUser = async (payload) => {
   });
   if (isUserExists?.isVerified) {
     throw new appError_default(
-      status5.CONFLICT,
+      status6.CONFLICT,
       "User already exists with this email. please login"
     );
   }
@@ -716,12 +911,12 @@ var verifyEmail = async (payload) => {
   });
   if (!user) {
     throw new appError_default(
-      status5.NOT_FOUND,
+      status6.NOT_FOUND,
       "No registration found for this email. please register"
     );
   }
   if (user.isVerified) {
-    throw new appError_default(status5.CONFLICT, "Email already verified. please login");
+    throw new appError_default(status6.CONFLICT, "Email already verified. please login");
   }
   await verifyOtp({
     otp: Number(payload.otp),
@@ -750,17 +945,17 @@ var resendOtp = async (payload) => {
   });
   if (!user) {
     throw new appError_default(
-      status5.NOT_FOUND,
+      status6.NOT_FOUND,
       "No registration found for this email. please register"
     );
   }
   if (user.isVerified) {
-    throw new appError_default(status5.CONFLICT, "Email already verified. please login");
+    throw new appError_default(status6.CONFLICT, "Email already verified. please login");
   }
   const isOnCooldown = await redis_default.get(resendRedisKey(email));
   if (isOnCooldown) {
     throw new appError_default(
-      status5.TOO_MANY_REQUESTS,
+      status6.TOO_MANY_REQUESTS,
       "Please wait a minute before requesting another code"
     );
   }
@@ -779,26 +974,26 @@ var login = async (payload) => {
     where: { email }
   });
   if (!user) {
-    throw new appError_default(status5.NOT_FOUND, "No user found, please register");
+    throw new appError_default(status6.NOT_FOUND, "No user found, please register");
   }
   if (user.isBlocked) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "Your account has been blocked. please contact support"
     );
   }
   if (!user.isVerified) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "Please verify your email before logging in"
     );
   }
   if (!user.passwordHash) {
-    throw new appError_default(status5.UNAUTHORIZED, "Invalid credentials");
+    throw new appError_default(status6.UNAUTHORIZED, "Invalid credentials");
   }
   const isPasswordValid = await comparePassword(password, user.passwordHash);
   if (!isPasswordValid) {
-    throw new appError_default(status5.UNAUTHORIZED, "Invalid credentials");
+    throw new appError_default(status6.UNAUTHORIZED, "Invalid credentials");
   }
   await prisma.user.update({
     where: { id: user.id },
@@ -818,20 +1013,20 @@ var login = async (payload) => {
 var refreshSession = async (refreshToken) => {
   if (!refreshToken) {
     throw new appError_default(
-      status5.UNAUTHORIZED,
+      status6.UNAUTHORIZED,
       "You are not logged in. Please log in to access this resource."
     );
   }
   const decodedData = verifyToken(refreshToken, config_default.jwt_refresh_secret);
   if (!decodedData.success || !decodedData.data) {
     throw new appError_default(
-      status5.UNAUTHORIZED,
+      status6.UNAUTHORIZED,
       "Your session has expired. Please log in again"
     );
   }
   if (!await isCurrentRefreshToken(decodedData.data.id, refreshToken)) {
     throw new appError_default(
-      status5.UNAUTHORIZED,
+      status6.UNAUTHORIZED,
       "Your session has expired. Please log in again"
     );
   }
@@ -839,17 +1034,17 @@ var refreshSession = async (refreshToken) => {
     where: { id: decodedData.data.id }
   });
   if (!user) {
-    throw new appError_default(status5.UNAUTHORIZED, "No account found.");
+    throw new appError_default(status6.UNAUTHORIZED, "No account found.");
   }
   if (user.isBlocked) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "Your account has been blocked. please contact support"
     );
   }
   if (!user.isVerified) {
     throw new appError_default(
-      status5.BAD_REQUEST,
+      status6.BAD_REQUEST,
       "Your account is not verified. Please verify your account to access this resource."
     );
   }
@@ -868,30 +1063,30 @@ var forgotPassword = async (payload) => {
   const email = payload.email.trim().toLowerCase();
   const user = await prisma.user.findUnique({ where: { email } });
   if (!user) {
-    throw new appError_default(status5.NOT_FOUND, "No account found for this email");
+    throw new appError_default(status6.NOT_FOUND, "No account found for this email");
   }
   if (user.isBlocked) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "Your account has been blocked. please contact support"
     );
   }
   if (!user.isVerified) {
     throw new appError_default(
-      status5.BAD_REQUEST,
+      status6.BAD_REQUEST,
       "Your account is not verified. please verify your email first"
     );
   }
   if (user.provider === "GOOGLE" || !user.passwordHash) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "This account signs in with Google. please use Google login"
     );
   }
   const isOnCooldown = await redis_default.get(forgotPasswordCooldownKey(email));
   if (isOnCooldown) {
     throw new appError_default(
-      status5.TOO_MANY_REQUESTS,
+      status6.TOO_MANY_REQUESTS,
       "Please wait a minute before requesting another code"
     );
   }
@@ -933,7 +1128,7 @@ var forgotPassword = async (payload) => {
     console.log("Password reset email could not be sent", error);
     if (config_default.environment !== "development") {
       throw new appError_default(
-        status5.BAD_GATEWAY,
+        status6.BAD_GATEWAY,
         "Password reset email could not be sent. please try again later"
       );
     }
@@ -943,23 +1138,23 @@ var resetPassword = async (payload) => {
   const email = payload.email.trim().toLowerCase();
   const user = await prisma.user.findUnique({ where: { email } });
   if (!user) {
-    throw new appError_default(status5.NOT_FOUND, "No account found for this email");
+    throw new appError_default(status6.NOT_FOUND, "No account found for this email");
   }
   if (user.isBlocked) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "Your account has been blocked. please contact support"
     );
   }
   if (!user.isVerified) {
     throw new appError_default(
-      status5.BAD_REQUEST,
+      status6.BAD_REQUEST,
       "Your account is not verified. please verify your email first"
     );
   }
   if (user.provider === "GOOGLE" || !user.passwordHash) {
     throw new appError_default(
-      status5.FORBIDDEN,
+      status6.FORBIDDEN,
       "This account signs in with Google. please use Google login"
     );
   }
@@ -993,7 +1188,7 @@ var resetPassword = async (payload) => {
 var googleLogin = async (payload) => {
   if (!config_default.google_client_id) {
     throw new appError_default(
-      status5.INTERNAL_SERVER_ERROR,
+      status6.INTERNAL_SERVER_ERROR,
       "Google login is not configured on this server"
     );
   }
@@ -1006,13 +1201,13 @@ var googleLogin = async (payload) => {
     idTokenPayload = ticket.getPayload();
   } catch {
     throw new appError_default(
-      status5.UNAUTHORIZED,
+      status6.UNAUTHORIZED,
       "Google login failed. the ID token is invalid or expired"
     );
   }
   if (!idTokenPayload?.email || !idTokenPayload.sub) {
     throw new appError_default(
-      status5.UNAUTHORIZED,
+      status6.UNAUTHORIZED,
       "Google ID token is missing the email claim"
     );
   }
@@ -1022,7 +1217,7 @@ var googleLogin = async (payload) => {
   if (existingUser) {
     if (existingUser.isBlocked) {
       throw new appError_default(
-        status5.FORBIDDEN,
+        status6.FORBIDDEN,
         "Your account has been blocked. please contact support"
       );
     }
@@ -1061,7 +1256,7 @@ var googleLogin = async (payload) => {
   }
   if (!user) {
     throw new appError_default(
-      status5.INTERNAL_SERVER_ERROR,
+      status6.INTERNAL_SERVER_ERROR,
       "Google login failed. please try again"
     );
   }
@@ -1086,7 +1281,7 @@ var getMe = async (userId) => {
     omit: { passwordHash: true }
   });
   if (!user) {
-    throw new appError_default(status5.NOT_FOUND, "User not found");
+    throw new appError_default(status6.NOT_FOUND, "User not found");
   }
   return user;
 };
@@ -1147,7 +1342,7 @@ var setSessionCookies = (res, tokens) => {
 var registerUser2 = catchAsync(async (req, res, _) => {
   await AuthService.registerUser(req.body);
   sendResponse_default(res, {
-    status: status6.OK,
+    status: status7.OK,
     message: "OTP has been sent to email"
   });
 });
@@ -1155,7 +1350,7 @@ var verifyEmail2 = catchAsync(async (req, res) => {
   const result = await AuthService.verifyEmail(req.body);
   setSessionCookies(res, result);
   sendResponse_default(res, {
-    status: status6.CREATED,
+    status: status7.CREATED,
     message: "Email verified and user registration successful",
     data: { user: result.user }
   });
@@ -1163,7 +1358,7 @@ var verifyEmail2 = catchAsync(async (req, res) => {
 var resendOtp2 = catchAsync(async (req, res) => {
   await AuthService.resendOtp(req.body);
   sendResponse_default(res, {
-    status: status6.OK,
+    status: status7.OK,
     message: "OTP has been sent to email"
   });
 });
@@ -1252,97 +1447,97 @@ var AuthController = {
 };
 
 // src/app/modules/auth/auth.schema.ts
-import z from "zod";
-var passwordField = z.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
-var registerSchema = z.object(
+import z2 from "zod";
+var passwordField = z2.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
+var registerSchema = z2.object(
   {
-    name: z.string("Name is required").min(1, "Name is required"),
-    email: z.email("Invalid email format"),
+    name: z2.string("Name is required").min(1, "Name is required"),
+    email: z2.email("Invalid email format"),
     password: passwordField,
-    role: z.enum(["STUDENT", "INSTRUCTOR"])
+    role: z2.enum(["STUDENT", "INSTRUCTOR"])
   },
   "Please provide a valid object"
 );
-var verifyOtpSchema = z.object({
-  email: z.email("Invalid email format"),
-  otp: z.string("OTP is required").length(6, "OTP must be 6 digits")
+var verifyOtpSchema = z2.object({
+  email: z2.email("Invalid email format"),
+  otp: z2.string("OTP is required").length(6, "OTP must be 6 digits")
 });
-var resendOtpSchema = z.object({
-  email: z.email("Invalid email format")
+var resendOtpSchema = z2.object({
+  email: z2.email("Invalid email format")
 });
-var loginSchema = z.object({
-  email: z.email("Invalid email format"),
+var loginSchema = z2.object({
+  email: z2.email("Invalid email format"),
   password: passwordField
 });
-var googleLoginSchema = z.object({
-  id_token: z.string("id_token is required").min(1, "Google ID token is required")
+var googleLoginSchema = z2.object({
+  id_token: z2.string("id_token is required").min(1, "Google ID token is required")
 });
-var forgotPasswordSchema = z.object({
-  email: z.email("Invalid email format")
+var forgotPasswordSchema = z2.object({
+  email: z2.email("Invalid email format")
 });
-var resetPasswordSchema = z.object({
-  email: z.email("Invalid email format"),
-  otp: z.string("OTP is required").length(6, "OTP must be 6 digits"),
+var resetPasswordSchema = z2.object({
+  email: z2.email("Invalid email format"),
+  otp: z2.string("OTP is required").length(6, "OTP must be 6 digits"),
   new_password: passwordField
 });
 
 // src/app/modules/auth/auth.route.ts
-var router = Router();
-router.post(
+var router2 = Router2();
+router2.post(
   "/register",
   validateRequest_default(registerSchema),
   AuthController.registerUser
 );
-router.post(
+router2.post(
   "/verify-email",
   validateRequest_default(verifyOtpSchema),
   AuthController.verifyEmail
 );
-router.post(
+router2.post(
   "/resend-otp",
   validateRequest_default(resendOtpSchema),
   AuthController.resendOtp
 );
-router.post("/login", validateRequest_default(loginSchema), AuthController.login);
-router.post(
+router2.post("/login", validateRequest_default(loginSchema), AuthController.login);
+router2.post(
   "/google",
   validateRequest_default(googleLoginSchema),
   AuthController.googleLogin
 );
-router.post(
+router2.post(
   "/forgot-password",
   validateRequest_default(forgotPasswordSchema),
   AuthController.forgotPassword
 );
-router.post(
+router2.post(
   "/reset-password",
   validateRequest_default(resetPasswordSchema),
   AuthController.resetPassword
 );
-router.post("/refresh", AuthController.refreshSession);
-router.post("/logout", AuthController.logout);
-router.get("/me", auth_default(), AuthController.getMe);
-var AuthRoutes = router;
+router2.post("/refresh", AuthController.refreshSession);
+router2.post("/logout", AuthController.logout);
+router2.get("/me", auth_default(), AuthController.getMe);
+var AuthRoutes = router2;
 
 // src/app/modules/user/user.route.ts
-import { Router as Router2 } from "express";
+import { Router as Router3 } from "express";
 
 // src/app/lib/multer.ts
 import multer from "multer";
-import z2 from "zod";
+import z3 from "zod";
 var MAX_FILE_SIZE = 10 * 1024 * 1024;
 var storage = multer.memoryStorage();
 var upload = multer({
   storage,
   limits: { fileSize: MAX_FILE_SIZE }
 });
-var multerFileSchema = z2.object({
-  fieldname: z2.string(),
-  originalname: z2.string(),
-  encoding: z2.string(),
-  mimetype: z2.string(),
-  buffer: z2.instanceof(Buffer),
-  size: z2.number()
+var multerFileSchema = z3.object({
+  fieldname: z3.string(),
+  originalname: z3.string(),
+  encoding: z3.string(),
+  mimetype: z3.string(),
+  buffer: z3.instanceof(Buffer),
+  size: z3.number()
 });
 var multer_default = upload;
 
@@ -1392,7 +1587,7 @@ var mergeMulterPayload = (...fields) => {
 var mergeMulterPayload_default = mergeMulterPayload;
 
 // src/app/modules/user/user.service.ts
-import status7 from "http-status";
+import status8 from "http-status";
 
 // src/app/lib/cloudinary.ts
 import { v2 as Cloudinary } from "cloudinary";
@@ -1438,7 +1633,7 @@ var getMyProfile = async (userId) => {
     omit: { passwordHash: true }
   });
   if (!userProfile) {
-    throw new appError_default(status7.NOT_FOUND, "User profile not found");
+    throw new appError_default(status8.NOT_FOUND, "User profile not found");
   }
   return userProfile;
 };
@@ -1449,7 +1644,7 @@ var updateProfile = async (user, payload) => {
       where: { email }
     });
     if (isEmailTaken) {
-      throw new appError_default(status7.CONFLICT, "This email is already in use");
+      throw new appError_default(status8.CONFLICT, "This email is already in use");
     }
   }
   const updatedUser = await prisma.user.update({
@@ -1468,11 +1663,11 @@ var changePassword = async (user, payload) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status7.NOT_FOUND, "User not found");
+    throw new appError_default(status8.NOT_FOUND, "User not found");
   }
   if (!existingUser.passwordHash) {
     throw new appError_default(
-      status7.BAD_REQUEST,
+      status8.BAD_REQUEST,
       "No password is set for this account"
     );
   }
@@ -1481,7 +1676,7 @@ var changePassword = async (user, payload) => {
     existingUser.passwordHash
   );
   if (!isCurrentPasswordValid) {
-    throw new appError_default(status7.UNAUTHORIZED, "Current password is incorrect");
+    throw new appError_default(status8.UNAUTHORIZED, "Current password is incorrect");
   }
   const hashedPassword = await hashPassword(new_password);
   await prisma.user.update({
@@ -1495,13 +1690,13 @@ var updateAvatar = async (user, avatar) => {
     where: { id: user.id }
   });
   if (!existingUser) {
-    throw new appError_default(status7.NOT_FOUND, "User not found");
+    throw new appError_default(status8.NOT_FOUND, "User not found");
   }
   const avatarDetails = await uploadImage_default(avatar.buffer, {
     folder: "profile/avatar"
   });
   if (!avatarDetails) {
-    throw new appError_default(status7.BAD_REQUEST, "Avatar file is required");
+    throw new appError_default(status8.BAD_REQUEST, "Avatar file is required");
   }
   await prisma.user.update({
     where: { id: user.id },
@@ -1565,36 +1760,36 @@ var UserController = {
 };
 
 // src/app/modules/user/user.schema.ts
-import z3 from "zod";
-var passwordField2 = z3.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
-var updateProfileSchema = z3.object({
-  name: z3.string("Name must be string").min(1, "Name can't be empty").optional(),
-  email: z3.email("Invalid email format").optional()
+import z4 from "zod";
+var passwordField2 = z4.string("password is required").min(8, "password must be 8 characters long").max(24, "password can't be more that 24 characters").regex(/[a-z]/, "password should have one small letter").regex(/[A-Z]/, "password should have one capital letter");
+var updateProfileSchema = z4.object({
+  name: z4.string("Name must be string").min(1, "Name can't be empty").optional(),
+  email: z4.email("Invalid email format").optional()
 });
-var changePasswordSchema = z3.object({
-  current_password: z3.string("Current password is required"),
+var changePasswordSchema = z4.object({
+  current_password: z4.string("Current password is required"),
   new_password: passwordField2
 });
-var updateAvatarSchema = z3.object({
+var updateAvatarSchema = z4.object({
   avatar: multerFileSchema
 });
 
 // src/app/modules/user/user.route.ts
-var router2 = Router2();
-router2.get("/me", auth_default(), UserController.getMyProfile);
-router2.patch(
+var router3 = Router3();
+router3.get("/me", auth_default(), UserController.getMyProfile);
+router3.patch(
   "/me",
   auth_default(),
   validateRequest_default(updateProfileSchema),
   UserController.updateProfile
 );
-router2.patch(
+router3.patch(
   "/me/password",
   auth_default(),
   validateRequest_default(changePasswordSchema),
   UserController.changePassword
 );
-router2.patch(
+router3.patch(
   "/me/avatar",
   auth_default(),
   multer_default.single("avatar"),
@@ -1602,7 +1797,7 @@ router2.patch(
   validateRequest_default(updateAvatarSchema),
   UserController.updateAvatar
 );
-var UserRoutes = router2;
+var UserRoutes = router3;
 
 // src/app.ts
 var app = express();
@@ -1618,6 +1813,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 app.use("/api/v1/auth", AuthRoutes);
 app.use("/api/v1/users", UserRoutes);
+app.use("/api/v1/admin", AdminRoutes);
 app.get("/", async (_, res) => {
   res.status(200).json({
     success: true,
